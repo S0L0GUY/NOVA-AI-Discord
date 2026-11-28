@@ -15,8 +15,12 @@ try:
         if api_host is not None:
             print(f"An LM Studio API server instance is available at {api_host}")
         else:
-            print("No LM Studio API server instance found on any of the default local ports")
-            raise RuntimeError(f"`api_host` is {api_host}`; Program failed to find a valid API host")
+            print(
+                "No LM Studio API server instance found on any of the default local ports"
+            )
+            raise RuntimeError(
+                f"`api_host` is {api_host}`; Program failed to find a valid API host"
+            )
 
     if model:
         model = lms.llm(model)
