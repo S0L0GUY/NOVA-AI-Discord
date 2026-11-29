@@ -1,4 +1,4 @@
-from examples.message_history import LocalServerReader, LocalServerManager
+from classes.message_history import LocalServerReader, LocalServerManager
 
 server_store = "json/server_store.json"
 server_reader = LocalServerReader(server_store)
@@ -22,7 +22,9 @@ print(
 message = server_reader.get_channel_message(
     servers[0], channels_in_server[0], number_of_messages - 1
 )
-print(f'Message {number_of_messages} in {channels_in_server[0]} is "{message["content"]}", sent at {message["time_sent"]}')
+print(
+    f'Message {number_of_messages} in {channels_in_server[0]} is "{message["content"]}", sent at {message["time_sent"]}'
+)
 
 print()
 
@@ -58,14 +60,18 @@ print("Channel Pass: Passed")
 
 
 # Message
-if not server_reader.check_presence(servers[0], channels_in_server[0], number_of_messages):
+if not server_reader.check_presence(
+    servers[0], channels_in_server[0], number_of_messages
+):
     passed_or_failed = "Passed"
 else:
     raise RuntimeError("Message Fail: Failed")
 
 print("Message Fail: Passed")
 
-if server_reader.check_presence(servers[0], channels_in_server[0], number_of_messages - 1):
+if server_reader.check_presence(
+    servers[0], channels_in_server[0], number_of_messages - 1
+):
     passed_or_failed = "Passed"
 else:
     raise RuntimeError("Message Pass: Failed")
@@ -74,8 +80,12 @@ print("Message Pass: Passed")
 
 print()
 
-recent_messages = server_reader.get_recent_messages(servers[0], channels_in_server[0], number_of_messages)
-print(f"All recent messages in  the {channels_in_server[0]} channel:\n{recent_messages}")
+recent_messages = server_reader.get_recent_messages(
+    servers[0], channels_in_server[0], number_of_messages
+)
+print(
+    f"All recent messages in  the {channels_in_server[0]} channel:\n{recent_messages}"
+)
 
 print()
 print("----- LocalServerManager ----------------------------------")

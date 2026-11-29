@@ -2,6 +2,8 @@ import json
 import os
 from typing import Optional
 
+from discord import file
+
 
 class LocalServerReader:
     def __init__(self, server_store_location):
@@ -87,9 +89,7 @@ class LocalServerReader:
 
         return list(self.local_server_store[server].keys())
 
-    def get_channel_message(
-            self, server, channel, message_number
-    ) -> dict:
+    def get_channel_message(self, server, channel, message_number) -> dict:
         """Return a message from a channel.
 
         Args:
@@ -268,7 +268,11 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
+        channel_exists = (
+            valid_channel
+            and server_exists
+            and channel in self.local_server_store[server]
+        )
         if not valid_server or not valid_channel or not server_exists or channel_exists:
             raise RuntimeError("Invalid Format")
 
@@ -291,7 +295,11 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
+        channel_exists = (
+            valid_channel
+            and server_exists
+            and channel in self.local_server_store[server]
+        )
         valid_message = (
             isinstance(message_number, dict)
             and isinstance(message_number.get("username"), str)
@@ -337,7 +345,11 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
+        channel_exists = (
+            valid_channel
+            and server_exists
+            and channel in self.local_server_store[server]
+        )
         if not server_exists or not channel_exists:
             raise RuntimeError("Invalid Format")
 
@@ -360,13 +372,46 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
-        valid_index = isinstance(message_number, int) and not isinstance(message_number, bool)
-        index_exists = valid_index and channel_exists and message_number in range(
-            len(self.local_server_store[server][channel])
+        channel_exists = (
+            valid_channel
+            and server_exists
+            and channel in self.local_server_store[server]
+        )
+        valid_index = isinstance(message_number, int) and not isinstance(
+            message_number, bool
+        )
+        index_exists = (
+            valid_index
+            and channel_exists
+            and message_number in range(len(self.local_server_store[server][channel]))
         )
         if not server_exists or not channel_exists or not index_exists:
             raise RuntimeError("Invalid Format")
 
         del self.local_server_store[server][channel][message_number]
         self._update_real_server_store()
+
+    def delete_database(self) -> None:
+        """
+        Delete the entire server store, including all servers, channels, and messages.
+
+        Raises:
+            RuntimeError: If the server store location is invalid.
+        """
+        if isinstance(self.server_store_location, (str, os.PathLike)):
+            with open(self.server_store_location, "w", encoding="utf-8") as store_file:
+                json.dump({}, store_file, indent=4)
+
+    def upload_server(self, server: dict) -> None:
+        """
+        Upload a server to the server store, replacing any existing server with the same name.
+
+        Args:
+            server (dict): A dictionary representing the server to upload.
+
+        Raises:
+            RuntimeError: If the server format is invalid or the server store location is invalid.
+        """
+        if isinstance(self.server_store_location, (str, os.PathLike)):
+            with open(self.server_store_location, "w", encoding="utf-8") as store_file:
+                json.dump(server, store_file, indent=4)

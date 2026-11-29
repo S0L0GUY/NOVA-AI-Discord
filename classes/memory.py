@@ -2,10 +2,13 @@
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
+
+FIELDS = ("type", "content", "tags", "created_at", "updated_at", "importance")
 
 
 class MemoryType(Enum):
@@ -16,19 +19,51 @@ class MemoryType(Enum):
     QUICK_NOTE = "quick_note"  # Quick thoughts/reminders (1-3 days)
 
 
+# Days before each type is auto-purged; 0 means never.
+DEFAULT_TTL_DAYS = {
+    MemoryType.QUICK_NOTE.value: 3,
+    MemoryType.SHORT_TERM.value: 7,
+    MemoryType.LONG_TERM.value: 0,
+}
+
+
+def _now() -> str:
+    return datetime.now().isoformat()
+
+
+def _load_tags(raw: Optional[str]) -> list:
+    try:
+        return json.loads(raw) if raw else []
+    except ValueError:
+        return []
+
+
+def _to_dict(row: sqlite3.Row) -> dict:
+    memory = dict(row)
+    memory["tags"] = _load_tags(memory["tags"])
+    return memory
+
+
+@contextmanager
+def _connect(path) -> Iterator[sqlite3.Connection]:
+    """Open a connection that commits on success and always closes."""
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
 class MemoryManager:
     """Manages multi-level memories with SQLite persistence."""
 
     def __init__(self, db_path: str = "memories.db"):
-        """Initialize memory manager with SQLite database."""
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
-
-    def _init_db(self) -> None:
-        """Initialize database schema if it doesn't exist."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
+        with _connect(self.db_path) as conn:
+            conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,17 +73,14 @@ class MemoryManager:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     importance INTEGER DEFAULT 1
-                )
-            """
+                );
+                CREATE INDEX IF NOT EXISTS idx_type ON memories(type);
+                CREATE INDEX IF NOT EXISTS idx_created ON memories(created_at);
+                CREATE INDEX IF NOT EXISTS idx_importance ON memories(importance);
+                """
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_type ON memories(type)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_created ON memories(created_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_importance ON memories(importance)"
-            )
-            conn.commit()
+
+    # ----- Active memories -------------------------------------------------
 
     def store_memory(
         self,
@@ -58,19 +90,14 @@ class MemoryManager:
         importance: int = 1,
     ) -> int:
         """Store a new memory. Returns memory ID."""
-        now = datetime.now().isoformat()
-        tags_json = json.dumps(tags or [])
-
-        with sqlite3.connect(self.db_path) as conn:
+        now = _now()
+        with _connect(self.db_path) as conn:
             cursor = conn.execute(
-                """
-                INSERT INTO memories (type, content, tags, created_at, updated_at, importance)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (memory_type.value, content, tags_json, now, now, importance),
+                "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (memory_type.value, content, json.dumps(tags or []), now, now, importance),
             )
-            conn.commit()
-            return cursor.lastrowid  # type: ignore
+            return cursor.lastrowid  # type: ignore[return-value]
 
     def fetch_memories(
         self,
@@ -79,62 +106,45 @@ class MemoryManager:
         limit: Optional[int] = None,
         order_by: str = "updated_at DESC",
     ) -> list[dict]:
-        """Fetch memories with optional filtering. Returns list of memory dicts."""
+        """Fetch memories, optionally filtered by type and tags (all tags must match)."""
         query = "SELECT * FROM memories WHERE 1=1"
-        params = []
-
+        params: list = []
         if memory_type:
             query += " AND type = ?"
             params.append(memory_type.value)
-
-        if tags:
-            # Simple tag matching (any tag present)
-            for tag in tags:
-                query += " AND tags LIKE ?"
-                params.append(f"%{tag}%")
-
-        query += f" ORDER BY {order_by}"
-
+        for tag in tags or []:
+            query += " AND tags LIKE ?"
+            params.append(f"%{tag}%")
+        query += f" ORDER BY {order_by}"  # order_by must come from code, never user input
         if limit:
-            query += f" LIMIT {limit}"
+            query += " LIMIT ?"
+            params.append(int(limit))
 
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute(query, params)
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "id": row["id"],
-                "type": row["type"],
-                "content": row["content"],
-                "tags": json.loads(row["tags"]),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "importance": row["importance"],
-            }
-            for row in rows
-        ]
+        with _connect(self.db_path) as conn:
+            return [_to_dict(row) for row in conn.execute(query, params)]
 
     def fetch_all_memories(self) -> list[dict]:
         """Fetch all memories of all types."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC")
-            rows = cursor.fetchall()
+        return self.fetch_memories()
 
-        return [
-            {
-                "id": row["id"],
-                "type": row["type"],
-                "content": row["content"],
-                "tags": json.loads(row["tags"]),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "importance": row["importance"],
-            }
-            for row in rows
-        ]
+    def get_memory(self, memory_id: int) -> Optional[dict]:
+        """Get a specific memory by ID."""
+        with _connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+        return _to_dict(row) if row else None
+
+    def search_memories(self, query: str) -> list[dict]:
+        """Search memories by content or tags."""
+        pattern = f"%{query}%"
+        with _connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE content LIKE ? OR tags LIKE ? "
+                "ORDER BY updated_at DESC",
+                (pattern, pattern),
+            )
+            return [_to_dict(row) for row in rows]
 
     def update_memory(
         self,
@@ -144,257 +154,97 @@ class MemoryManager:
         importance: Optional[int] = None,
     ) -> bool:
         """Update a memory. Returns True if successful."""
-        updates = []
-        params = []
-
-        if content is not None:
-            updates.append("content = ?")
-            params.append(content)
-
-        if tags is not None:
-            updates.append("tags = ?")
-            params.append(json.dumps(tags))
-
-        if importance is not None:
-            updates.append("importance = ?")
-            params.append(importance)
-
-        if not updates:
+        changes = {
+            "content": content,
+            "tags": json.dumps(tags) if tags is not None else None,
+            "importance": importance,
+        }
+        changes = {k: v for k, v in changes.items() if v is not None}
+        if not changes:
             return False
+        changes["updated_at"] = _now()
 
-        updates.append("updated_at = ?")
-        params.append(datetime.now().isoformat())
-        params.append(memory_id)
-
-        with sqlite3.connect(self.db_path) as conn:
+        assignments = ", ".join(f"{column} = ?" for column in changes)
+        with _connect(self.db_path) as conn:
             cursor = conn.execute(
-                f"UPDATE memories SET {', '.join(updates)} WHERE id = ?",
-                params,
+                f"UPDATE memories SET {assignments} WHERE id = ?",
+                (*changes.values(), memory_id),
             )
-            conn.commit()
             return cursor.rowcount > 0
 
     def delete_memory(
         self, memory_id: int, archive_db_path: Optional[str] = None
     ) -> bool:
-        """Archive a memory (to the archive DB) then delete it from the main DB.
+        """Archive a memory, then delete it. Returns True if it was deleted.
 
-        If `archive_db_path` is None the default archive DB next to the main DB
-        will be used. Returns True if the memory was removed from the main DB.
+        Archiving is best-effort: if it fails, the memory is still deleted.
         """
-        # Fetch the memory first
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cur = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,))
-            row = cur.fetchone()
-
-        if not row:
+        row = self._get_row(memory_id)
+        if row is None:
             return False
 
-        # Determine archive DB path
-        if not archive_db_path:
-            archive_db_path = self._default_archive_path()
-        else:
-            p = Path(archive_db_path)
-            if not p.is_absolute():
-                archive_db_path = str(self.db_path.parent.joinpath(archive_db_path))
-
-        now = datetime.now().isoformat()
-
-        # Try to insert into archive DB, but do not fail deletion if archiving fails
         try:
-            with sqlite3.connect(archive_db_path) as aconn:
+            with _connect(self._archive_path(archive_db_path)) as aconn:
+                self._ensure_archive_table(aconn)
                 aconn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS archived_memories (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        orig_id INTEGER,
-                        type TEXT,
-                        content TEXT,
-                        tags TEXT,
-                        created_at TEXT,
-                        updated_at TEXT,
-                        importance INTEGER,
-                        deleted_at TEXT
-                    )
-                    """
+                    "INSERT INTO archived_memories (orig_id, type, content, tags, "
+                    "created_at, updated_at, importance, deleted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (row["id"], *(row[f] for f in FIELDS), _now()),
                 )
-                aconn.execute(
-                    """
-                    INSERT INTO archived_memories (
-                        orig_id, type, content, tags, created_at, updated_at, importance, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        row["id"],
-                        row["type"],
-                        row["content"],
-                        row["tags"],
-                        row["created_at"],
-                        row["updated_at"],
-                        row["importance"],
-                        now,
-                    ),
-                )
-                aconn.commit()
-        except Exception:
-            # ignore archiving errors and proceed with deletion
+        except sqlite3.Error:
             pass
 
-        # Delete from main DB
-        with sqlite3.connect(self.db_path) as conn2:
-            cursor = conn2.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            conn2.commit()
+        with _connect(self.db_path) as conn:
+            cursor = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             return cursor.rowcount > 0
 
     def purge_expired(
         self, ttl_days_map: Optional[dict] = None, archive_db_path: Optional[str] = None
     ) -> list[dict]:
-        """Purge expired memories according to TTL map.
+        """Archive and delete memories older than their type's TTL.
 
-        ttl_days_map: mapping of memory type string to days (int). If a type maps to
-        0 or a non-positive value, it is not auto-deleted.
-
-        Returns a list of metadata for deleted memories.
+        ttl_days_map maps a memory type string to days; missing types use
+        DEFAULT_TTL_DAYS, and 0 or less means never purge. Returns the
+        id, type, created_at and content of each deleted memory.
         """
-        # Defaults if not provided
-        defaults = {
-            MemoryType.QUICK_NOTE.value: 3,
-            MemoryType.SHORT_TERM.value: 7,
-            MemoryType.LONG_TERM.value: 0,
-        }
-
-        ttl_map = {}
-        if ttl_days_map:
-            # normalize keys to str and coerce values defensively
-            for k, v in ttl_days_map.items():
-                try:
-                    ttl_map[str(k)] = int(v) if v is not None else 0
-                except (TypeError, ValueError):
-                    ttl_map[str(k)] = 0
-
-        # Fill missing with defaults
-        for k, v in defaults.items():
-            ttl_map.setdefault(k, v)
+        ttl_map = dict(DEFAULT_TTL_DAYS)
+        for key, days in (ttl_days_map or {}).items():
+            try:
+                ttl_map[str(key)] = int(days or 0)
+            except (TypeError, ValueError):
+                ttl_map[str(key)] = 0
 
         now = datetime.now()
+        with _connect(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM memories").fetchall()
+
         deleted = []
-
-        # Fetch all memories and filter in Python to avoid SQL datetime format issues
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT * FROM memories")
-            rows = cursor.fetchall()
-
         for row in rows:
-            mem_type = row["type"]
-            ttl_days = int(ttl_map.get(mem_type, 0))
+            ttl_days = ttl_map.get(row["type"], 0)
             if ttl_days <= 0:
                 continue
-
             try:
                 created = datetime.fromisoformat(row["created_at"])
-            except Exception:
-                # Skip rows with invalid dates
+            except (TypeError, ValueError):
                 continue
-
-            if created + timedelta(days=ttl_days) <= now:
-                # Delegate archiving+deletion to delete_memory which will
-                # archive into `archive_db_path` (or default) and then remove
-                # the row from the main DB.
-                try:
-                    removed = False
-                    if archive_db_path:
-                        removed = self.delete_memory(
-                            row["id"], archive_db_path=archive_db_path
-                        )
-                    else:
-                        removed = self.delete_memory(row["id"])
-
-                    if removed:
-                        deleted.append(
-                            {
-                                "id": row["id"],
-                                "type": mem_type,
-                                "created_at": row["created_at"],
-                                "content": row["content"],
-                            }
-                        )
-                except Exception:
-                    # if anything goes wrong, skip this row
-                    continue
-
+            if created + timedelta(days=ttl_days) > now:
+                continue
+            if self.delete_memory(row["id"], archive_db_path):
+                deleted.append(
+                    {k: row[k] for k in ("id", "type", "created_at", "content")}
+                )
         return deleted
 
-    def get_memory(self, memory_id: int) -> Optional[dict]:
-        """Get a specific memory by ID."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,))
-            row = cursor.fetchone()
-
-        if not row:
-            return None
-
-        return {
-            "id": row["id"],
-            "type": row["type"],
-            "content": row["content"],
-            "tags": json.loads(row["tags"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-            "importance": row["importance"],
-        }
-
-    def search_memories(self, query: str) -> list[dict]:
-        """Search memories by content."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute(
-                """
-                SELECT * FROM memories
-                WHERE content LIKE ? OR tags LIKE ?
-                ORDER BY updated_at DESC
-                """,
-                (f"%{query}%", f"%{query}%"),
-            )
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "id": row["id"],
-                "type": row["type"],
-                "content": row["content"],
-                "tags": json.loads(row["tags"]),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "importance": row["importance"],
-            }
-            for row in rows
-        ]
-
     def get_stats(self) -> dict:
-        """Get memory statistics."""
-        with sqlite3.connect(self.db_path) as conn:
-            counts = {}
-            for mem_type in MemoryType:
-                cursor = conn.execute(
-                    "SELECT COUNT(*) as count FROM memories WHERE type = ?",
-                    (mem_type.value,),
-                )
-                counts[mem_type.value] = cursor.fetchone()[0]
+        """Get memory counts in total and by type."""
+        counts = {t.value: 0 for t in MemoryType}
+        with _connect(self.db_path) as conn:
+            for row in conn.execute("SELECT type, COUNT(*) FROM memories GROUP BY type"):
+                counts[row[0]] = row[1]
+        return {"total": sum(counts.values()), "by_type": counts}
 
-            cursor = conn.execute("SELECT COUNT(*) as count FROM memories")
-            total = cursor.fetchone()[0]
-
-        return {
-            "total": total,
-            "by_type": counts,
-        }
-
-    def _default_archive_path(self) -> str:
-        """Return default archive DB path next to the main DB."""
-        return str(self.db_path.parent.joinpath("memories_archive.db"))
+    # ----- Archive ---------------------------------------------------------
 
     def fetch_archived_memories(
         self,
@@ -402,115 +252,93 @@ class MemoryManager:
         limit: Optional[int] = None,
         order_by: str = "deleted_at DESC",
     ) -> list[dict]:
-        """Fetch archived memories from the archive DB.
-
-        If `archive_db_path` is None, use the default archive DB located
-        next to the main DB. If a relative path is provided, resolve it
-        relative to the main DB directory so the archive is found reliably
-        regardless of current working directory.
-        """
-        if not archive_db_path:
-            archive_db_path = self._default_archive_path()
-        else:
-            p = Path(archive_db_path)
-            if not p.is_absolute():
-                archive_db_path = str(self.db_path.parent.joinpath(archive_db_path))
+        """Fetch archived memories, or [] if there is no archive yet."""
+        query = f"SELECT * FROM archived_memories ORDER BY {order_by}"
+        params: list = []
+        if limit:
+            query += " LIMIT ?"
+            params.append(int(limit))
 
         try:
-            with sqlite3.connect(archive_db_path) as conn:
-                conn.row_factory = sqlite3.Row
-                query = f"SELECT * FROM archived_memories ORDER BY {order_by}"
-                if limit:
-                    query += f" LIMIT {limit}"
-                cursor = conn.execute(query)
-                rows = cursor.fetchall()
+            with _connect(self._archive_path(archive_db_path)) as conn:
+                rows = conn.execute(query, params).fetchall()
         except sqlite3.OperationalError:
-            # Archive DB or table doesn't exist yet
             return []
 
         result = []
         for row in rows:
-            rd = dict(row)
-            # Normalize tags safely
-            tags_raw = rd.get("tags")
-            if tags_raw is None:
-                tags = []
-            else:
-                try:
-                    tags = json.loads(tags_raw)
-                except Exception:
-                    tags = []
-
-            result.append(
-                {
-                    "archived_id": rd["id"],
-                    "orig_id": rd["orig_id"],
-                    "type": rd["type"],
-                    "content": rd["content"],
-                    "tags": tags,
-                    "created_at": rd["created_at"],
-                    "updated_at": rd["updated_at"],
-                    "importance": (
-                        rd["importance"] if rd["importance"] is not None else 0
-                    ),
-                    "deleted_at": rd["deleted_at"],
-                }
-            )
-
+            memory = _to_dict(row)
+            memory["archived_id"] = memory.pop("id")
+            memory["importance"] = memory["importance"] or 0
+            result.append(memory)
         return result
 
     def restore_archived_memory(
         self, archived_id: int, archive_db_path: Optional[str] = None
     ) -> bool:
-        """Restore an archived memory back into the main memories table."""
-        if not archive_db_path:
-            archive_db_path = self._default_archive_path()
-
-        with sqlite3.connect(archive_db_path) as aconn:
-            aconn.row_factory = sqlite3.Row
-            cursor = aconn.execute(
+        """Move an archived memory back into the main table (gets a new ID)."""
+        archive = self._archive_path(archive_db_path)
+        with _connect(archive) as aconn:
+            row = aconn.execute(
                 "SELECT * FROM archived_memories WHERE id = ?", (archived_id,)
+            ).fetchone()
+        if row is None:
+            return False
+
+        with _connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                tuple(row[f] for f in FIELDS),
             )
-            row = cursor.fetchone()
-            if not row:
-                return False
-
-            # Re-insert into main DB using original timestamps
-            with sqlite3.connect(self.db_path) as conn:
-                conn.execute(
-                    "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        row["type"],
-                        row["content"],
-                        row["tags"],
-                        row["created_at"],
-                        row["updated_at"],
-                        row["importance"],
-                    ),
-                )
-                conn.commit()
-
-            # Delete from archive
-            with sqlite3.connect(archive_db_path) as aconn2:
-                cursor = aconn2.execute(
-                    "DELETE FROM archived_memories WHERE id = ?", (archived_id,)
-                )
-                aconn2.commit()
-                return cursor.rowcount > 0
+        return self.delete_archived_memory(archived_id, archive)
 
     def delete_archived_memory(
         self, archived_id: int, archive_db_path: Optional[str] = None
     ) -> bool:
-        """Permanently delete an archived memory from the archive DB."""
-        if not archive_db_path:
-            archive_db_path = self._default_archive_path()
-
+        """Permanently delete an archived memory."""
         try:
-            with sqlite3.connect(archive_db_path) as aconn:
+            with _connect(self._archive_path(archive_db_path)) as aconn:
                 cursor = aconn.execute(
                     "DELETE FROM archived_memories WHERE id = ?", (archived_id,)
                 )
-                aconn.commit()
                 return cursor.rowcount > 0
         except sqlite3.OperationalError:
             return False
+
+    # ----- Helpers ---------------------------------------------------------
+
+    def _get_row(self, memory_id: int) -> Optional[sqlite3.Row]:
+        with _connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+
+    def _archive_path(self, archive_db_path: Optional[str] = None) -> str:
+        """Resolve the archive DB path; relative paths are next to the main DB."""
+        path = Path(archive_db_path or "memories_archive.db")
+        if not path.is_absolute():
+            path = self.db_path.parent / path
+        return str(path)
+
+    def _default_archive_path(self) -> str:
+        """Return the default archive DB path next to the main DB."""
+        return self._archive_path()
+
+    @staticmethod
+    def _ensure_archive_table(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS archived_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                orig_id INTEGER,
+                type TEXT,
+                content TEXT,
+                tags TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                importance INTEGER,
+                deleted_at TEXT
+            )
+            """
+        )
