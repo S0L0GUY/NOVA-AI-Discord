@@ -1,0 +1,37 @@
+# Settings for the code quality tools (see .github/CODE_QUALITY.md).
+# Flake8 and Pylint use .flake8 and .pylintrc instead.
+
+[tool.black]
+line-length = 127
+target-version = ["py311"]
+extend-exclude = '''
+/(\.venv.*|venv|data|images|json|docs)/
+'''
+
+[tool.isort]
+profile = "black"
+line_length = 127
+known_first_party = ["classes", "constants"]
+skip_glob = [".venv*/*", "venv/*", "docs/*"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+explicit_package_bases = true
+exclude = ['^\.venv', '^venv/', '^docs/', '^build/', '^tests/']
+
+[tool.pydocstyle]
+convention = "google"
+match_dir = '^(?!\.|venv|docs|build|dist|tests).*'
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.coverage.run]
+source = ["classes"]
+omit = ["tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

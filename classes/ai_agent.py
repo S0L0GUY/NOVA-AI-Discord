@@ -1,0 +1,890 @@
+"""The AI side of NOVA: decides whether to reply to a message and uses tools to act."""
+
+import asyncio
+import os
+import random
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterable, Optional, cast
+
+import discord
+import lmstudio as lms
+
+from classes.agent_helpers import (
+    ChatChannel,
+    can_see_memory,
+    dm_partner,
+    final_answer,
+    format_message,
+    looks_like_reply,
+    memory_line,
+    my_name_in,
+    people_in,
+    save_json,
+    utc_now,
+)
+from classes.agent_tools import ChatTools, MemoryTools, PlanningTools, SleepTools
+from classes.config import Config, ConfigFile
+from classes.dreams import Dreamer
+from classes.followups import FollowUps
+from classes.memory import MemoryManager
+from classes.mood import Mood, StatusRotation
+from classes.people import People
+from classes.sleep import SleepCycle, SleepPlan, SleepState, sleep_window
+from constants import (
+    FOLLOW_UPS_PATH,
+    GIF_NOTE,
+    IMAGES_HIDDEN_NOTE,
+    IMAGES_VISIBLE_NOTE,
+    MAX_ROUNDS,
+    PEOPLE_PATH,
+    PROJECT_DIR,
+    SLEEP_CHANGES_PATH,
+    STATUS_PATH,
+    TOOL_INSTRUCTIONS,
+)
+
+# Finds a channel to post a follow-up in: (channel id, DM user id) -> channel or None.
+ChannelResolver = Callable[[Optional[int], Optional[int]], Awaitable[Optional[ChatChannel]]]
+# Updates NOVA's Discord presence: (asleep, status text).
+PresenceSetter = Callable[[bool, Optional[str]], Awaitable[None]]
+
+# What's printed when her sleep state changes.
+_SLEEP_EVENTS = {
+    "asleep_on_start": "It's NOVA's sleep time, so she's asleep (pings will wake her).",
+    "bedtime": "It's NOVA's bedtime. She'll be reminded until she goes to sleep.",
+    "bedtime_moved": "NOVA moved her bedtime later, so she's staying up.",
+    "fell_asleep": "NOVA stayed up too long and fell asleep.",
+    "dozed_off": "The chat went quiet, so NOVA fell back asleep.",
+    "woke_up": "NOVA woke up.",
+}
+
+
+class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA's live state lives here.
+    """Runs the LM Studio model with tools for replying and for memory."""
+
+    def __init__(
+        self,
+        memory: MemoryManager,
+        get_history: Callable[[Any], list[dict]],
+        config: ConfigFile,
+        set_presence: Optional[PresenceSetter] = None,
+        get_conversations: Optional[Callable[[], list[dict]]] = None,
+        resolve_channel: Optional[ChannelResolver] = None,
+    ):
+        """Set up the agent.
+
+        Args:
+            memory: The memory store NOVA reads and writes.
+            get_history: Returns the stored messages (oldest first) for a channel.
+            config: config.yaml; LM Studio address, model, prompt and timings come from it.
+            set_presence: Called with (asleep, status text) to update her Discord status.
+            get_conversations: Returns every stored conversation for nightly dreams, as
+                dicts with "key", "label", "dm_with", "channel_id", "my_name", "messages".
+            resolve_channel: Finds the channel to post a follow-up in.
+        """
+        self.memory = memory
+        self.get_history = get_history
+        self.config = config
+        self.set_presence = set_presence
+        self.resolve_channel = resolve_channel
+        self.rng = random.Random()
+        self.sleep = SleepCycle()
+        self.sleep_plan = SleepPlan(SLEEP_CHANGES_PATH)
+        self.people = People(PEOPLE_PATH)
+        self.follow_ups = FollowUps(FOLLOW_UPS_PATH)
+        self.mood = Mood(self.rng)
+        self.status = StatusRotation(self.rng)
+        self.dreams = Dreamer(self, get_conversations)
+
+        # The LM Studio connection. The model handles one thing at a time.
+        self._exit_stack = AsyncExitStack()
+        self._client: Optional[lms.AsyncClient] = None
+        self._client_host: Optional[str] = None  # Host the client is connected to.
+        self._model_name: Optional[str] = None
+        self._model_can_see = False  # Whether the current model accepts images.
+        self.model_lock = asyncio.Lock()
+
+        # Per channel: the newest message, the last one handled, the pending
+        # "wait, then respond" task, and the latest unanswered message aimed at NOVA.
+        self._latest: dict[int, discord.Message] = {}
+        self._handled: dict[int, int] = {}
+        self._waiting: dict[int, asyncio.Task] = {}
+        self._addressed: dict[int, discord.Message] = {}
+        # Per channel: when NOVA will be back if she's "away from her phone".
+        self._afk_until: dict[int, datetime] = {}
+        # For starting conversations in quiet channels: when each silence started
+        # and how long to wait for it, silences already tried, and when she last
+        # broke a silence (for the daily limit).
+        self._silence_wait: dict[int, tuple[str, float]] = {}
+        self._silence_tried: dict[int, str] = {}
+        self._silence_posts: list[datetime] = []
+
+        # The channel someone last talked to NOVA in (for bedtime reminders),
+        # when to say good morning, and minutes counted by tick().
+        self._last_channel: Optional[ChatChannel] = None
+        self._good_morning_at: Optional[datetime] = None
+        self._ticks = 0
+        # Discord user IDs of people she's seen chatting, by lowercase username
+        # (for real @pings and for DMing follow-ups).
+        self.user_ids: dict[str, int] = {}
+        # When she last sent GIFs and follow-ups (for the limits in config.yaml).
+        self.gif_times: list[datetime] = []
+        self._follow_up_times: list[datetime] = []
+        self._started = datetime.now()
+        self._my_name: Optional[str] = None
+
+    async def __aenter__(self) -> "NovaAgent":
+        """Connect to LM Studio (or try again later if it isn't running yet)."""
+        try:
+            await self.get_model()
+        except Exception as error:
+            print(f"Couldn't reach LM Studio yet ({error!r}). Will try again when needed.")
+            await self.disconnect()
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        """Stop everything NOVA's doing and disconnect from LM Studio."""
+        for task in self._waiting.values():
+            task.cancel()
+        self.dreams.stop()
+        await self.disconnect()
+
+    # ----- Receiving messages ---------------------------------------------
+
+    def remember_user(self, user: discord.abc.User) -> None:
+        """Note someone's user ID, so "@name" in NOVA's messages can ping them."""
+        self.user_ids[user.name.lower()] = user.id
+
+    def notify(self, message: discord.Message, pinged: bool = False, addressed: bool = False) -> None:
+        """Tell NOVA a new message arrived. Returns immediately.
+
+        NOVA waits until the channel has been quiet for a moment, then looks
+        at everything new at once and decides whether to respond. While she's
+        asleep she ignores messages unless `pinged` (mentioned or replied to).
+        `addressed` means the message is aimed at her (a ping or her name), so
+        she should definitely answer.
+        """
+        now = datetime.now()
+        config = self.config.get()
+        self.remember_user(message.author)
+        if config.people_enabled:
+            self.people.seen(message.author.name, now)
+        woke = self.sleep.on_message(now, pinged)
+        if woke == "ignore":
+            return
+        if woke == "woken":
+            print(f"NOVA was woken up by @{message.author.name} in #{message.channel}")
+            self.mood.on_woken(now)
+            self.dreams.stop()  # Stop dreaming so she can answer.
+            self.update_presence()
+        self.mood.on_chat(now, addressed)
+
+        self._last_channel = cast(ChatChannel, message.channel)
+        channel_id = message.channel.id
+        if addressed:
+            self._addressed[channel_id] = message
+        self._latest[channel_id] = message
+
+        # A new message restarts the pause, like someone still reading.
+        waiting = self._waiting.get(channel_id)
+        if waiting is not None and not waiting.done():
+            waiting.cancel()
+        elif channel_id not in self._afk_until:
+            # Start of a new burst of messages: sometimes she's away from her phone.
+            self._maybe_go_afk(channel_id, config, now)
+        self._waiting[channel_id] = asyncio.create_task(self._respond_after_pause(channel_id))
+
+    def _maybe_go_afk(self, channel_id: int, config: Config, now: datetime) -> None:
+        """Sometimes NOVA doesn't see new messages for a few minutes, like a person."""
+        if self.sleep.state != SleepState.AWAKE or config.texting_afk_chance <= 0:
+            return
+        chance = config.texting_afk_chance
+        if config.mood_enabled:
+            chance *= self.mood.afk_factor(now, self.hours_to_bedtime(config, now), False)
+        if self.rng.random() >= chance:
+            return
+        low, high = sorted((config.texting_afk_minutes_min, config.texting_afk_minutes_max))
+        minutes = self.rng.uniform(low, high)
+        self._afk_until[channel_id] = now + timedelta(minutes=minutes)
+        print(f"NOVA is away from her phone for {minutes:.0f} min before seeing the new messages.")
+
+    async def _respond_after_pause(self, channel_id: int) -> None:
+        pause = self.config.get().reading_pause_seconds
+        await asyncio.sleep(pause * self.rng.uniform(0.7, 1.3))
+        afk_until = self._afk_until.get(channel_id)
+        if afk_until is not None:
+            await asyncio.sleep(max(0.0, (afk_until - datetime.now()).total_seconds()))
+            self._afk_until.pop(channel_id, None)
+        # From here on, newer messages start a new task instead of cancelling this one.
+        self._waiting.pop(channel_id, None)
+
+        async with self.model_lock:
+            message = self._latest[channel_id]
+            if self._handled.get(channel_id) == message.id:
+                return  # Already responded to everything up to this message.
+            self._handled[channel_id] = message.id
+            asked_by = self._addressed.pop(channel_id, None)
+            channel = cast(ChatChannel, message.channel)
+
+            situation = _situation(message, asked_by, was_afk=afk_until is not None)
+            acted = await self._respond_with_retries(channel, message, situation)
+
+            if asked_by is not None and not acted and self.config.get().always_reply_when_addressed:
+                print(f"NOVA didn't answer @{asked_by.author.name}; asking her again.")
+                await self._respond_with_retries(
+                    channel,
+                    message,
+                    f"(@{asked_by.author.name} is talking to you directly and waiting for an "
+                    "answer. Call send_message now with your reply.)",
+                    reply_only=True,
+                )
+
+    # ----- Every minute: sleep, status, follow-ups, dreams, quiet channels --
+
+    async def tick(self, channels: list[discord.TextChannel]) -> None:
+        """Call once a minute.
+
+        Handles bedtime, waking up, good mornings, her Discord status,
+        follow-ups, dreams, and starting conversations in quiet channels
+        (every 5 minutes).
+        """
+        config = self.config.get()
+        now = datetime.now()
+        self._update_sleep(config, now)
+        self._update_status(config, now)
+
+        if self.sleep.reminder_due(now, config.sleep_reminder_minutes) and not self._waiting:
+            await self._bedtime_reminder(now)
+        if self._good_morning_at and now >= self._good_morning_at:
+            self._good_morning_at = None
+            if self.sleep.state == SleepState.AWAKE:
+                await self._say_good_morning(channels)
+        if config.follow_ups_enabled and self.sleep.state == SleepState.AWAKE:
+            await self._send_follow_up(config, now)
+        if config.dreams_enabled:
+            self.dreams.maybe_start(config, now)
+
+        self._ticks += 1
+        if self._ticks % 5 == 0 and self.sleep.state == SleepState.AWAKE:
+            await self.check_quiet_channels(channels)
+
+        if channels:
+            self._my_name = channels[0].guild.me.name
+        self._write_status(config)
+
+    def _update_sleep(self, config: Config, now: datetime) -> None:
+        """Move NOVA between awake and asleep, and react to the change."""
+        window = self._sleep_window(config, now)
+        event = self.sleep.update(now, window, config.sleep_force_after_minutes, config.sleep_stay_awake_minutes)
+        if event is None:
+            return
+        print(_SLEEP_EVENTS[event])
+        if event == "woke_up":
+            self.status.clear()  # Pick a fresh morning status.
+            if self.rng.random() < config.sleep_good_morning_chance:
+                snooze = self.rng.uniform(0, max(0.0, config.sleep_snooze_minutes_max))
+                self._good_morning_at = now + timedelta(minutes=snooze)
+        if event in ("asleep_on_start", "fell_asleep", "dozed_off", "woke_up"):
+            self.update_presence()
+
+    def _update_status(self, config: Config, now: datetime) -> None:
+        """Change what her Discord status says she's doing every so often."""
+        if not config.status_enabled:
+            if self.status.text is not None:
+                self.status.clear()
+                self.update_presence()
+            return
+        if self.sleep.state == SleepState.ASLEEP or not self.status.due(now):
+            return
+        old = self.status.text
+        new = self.status.pick(now, config.status_options, config.status_change_minutes_min, config.status_change_minutes_max)
+        if new != old:
+            self.update_presence()
+
+    def _write_status(self, config: Config) -> None:
+        """Save NOVA's current state for the dashboard (dashboard.py)."""
+        now = datetime.now()
+        mood: Optional[str] = None
+        energy: Optional[int] = None
+        if config.mood_enabled:
+            mood, energy = self.mood.current(now, self.hours_to_bedtime(config, now), self.sleepy())
+        window = self.sleep.window
+        asleep = self.sleep.state == SleepState.ASLEEP
+        status = {
+            "updated": now.isoformat(timespec="seconds"),
+            "started": self._started.isoformat(timespec="seconds"),
+            "username": self._my_name,
+            "state": self.sleep.state.value,
+            "bedtime": window[0].isoformat(timespec="minutes") if window else None,
+            "wake_up": window[1].isoformat(timespec="minutes") if window else None,
+            "mood": mood,
+            "energy": energy,
+            "discord_status": "💤 sleeping" if asleep else self.status.text,
+            "model": self._model_name,
+            "lm_studio": self._client.api_host if self._client else None,
+            "can_see_images": self._model_can_see,
+            "dreaming": self.dreams.running,
+            "thinking": self.model_lock.locked(),
+            "afk_in": len(self._afk_until),
+        }
+        try:
+            save_json(STATUS_PATH, status)
+        except OSError as error:
+            print(f"Couldn't write {STATUS_PATH.name}: {error}")
+
+    def _sleep_window(self, config: Config, now: datetime) -> Optional[tuple[datetime, datetime]]:
+        """Return the night `now` falls in, using config.yaml plus NOVA's own changes."""
+        if not config.sleep_enabled:
+            return None
+        base = config.sleep_times()
+        return sleep_window(lambda day: self.sleep_plan.night_for(day, base), now)
+
+    def hours_to_bedtime(self, config: Config, now: datetime) -> Optional[float]:
+        """Return the hours until her next bedtime, if it's within the next 4 hours."""
+        if not config.sleep_enabled:
+            return None
+        if self.sleep.state != SleepState.AWAKE:
+            return 0.0
+        for minutes in range(0, 4 * 60 + 1, 15):
+            if self._sleep_window(config, now + timedelta(minutes=minutes)) is not None:
+                return minutes / 60
+        return None
+
+    def sleepy(self) -> bool:
+        """Whether it's past her bedtime or she was woken up."""
+        return self.sleep.state in (SleepState.BEDTIME, SleepState.WOKEN)
+
+    def typing_speed_factor(self) -> float:
+        """How much faster (>1) or slower (<1) than normal she types, from her mood."""
+        config = self.config.get()
+        if not config.mood_enabled:
+            return 1.0
+        now = datetime.now()
+        return self.mood.typing_speed(now, self.hours_to_bedtime(config, now), self.sleepy())
+
+    def update_presence(self) -> None:
+        """Show NOVA as sleeping, or awake with her current status, without waiting for it."""
+        set_presence = self.set_presence
+        if set_presence is None:
+            return
+        asleep = self.sleep.state == SleepState.ASLEEP
+        status = None if asleep else self.status.text
+
+        async def update() -> None:
+            try:
+                await set_presence(asleep, status)
+            except Exception as error:
+                print(f"Couldn't update NOVA's Discord status: {error!r}")
+
+        asyncio.create_task(update())
+
+    # ----- Follow-ups, bedtime, good morning --------------------------------
+
+    async def _send_follow_up(self, config: Config, now: datetime) -> None:
+        """Ask someone about something she planned to follow up on, if one is due."""
+        self._follow_up_times = [t for t in self._follow_up_times if now - t < timedelta(days=1)]
+        if len(self._follow_up_times) >= config.follow_ups_max_per_day:
+            return
+        item = self.follow_ups.pop_due(now)
+        if item is None:
+            return
+        channel = await self._follow_up_channel(item)
+        if channel is None:
+            print(f"Couldn't find where to follow up with @{item['username']}; dropped it.")
+            return
+        if channel.id in self._waiting:
+            self.follow_ups.items.append(item)  # Busy chat; try again next minute.
+            return
+
+        print(f"NOVA is following up with @{item['username']} about: {item['about']}")
+        self._follow_up_times.append(now)
+        async with self.model_lock:
+            await self._respond_with_retries(
+                channel,
+                None,
+                f"(Earlier you planned to check in with @{item['username']} about: "
+                f"{item['about']}. If it still makes sense, ask them about it now with "
+                "send_message, casually, like a friend who remembered. Mention them with "
+                f"@{item['username']} unless you're in a DM with them. If it doesn't fit "
+                "anymore (it was already talked about, or it's awkward), do nothing.)",
+            )
+
+    async def _follow_up_channel(self, item: dict) -> Optional[ChatChannel]:
+        """Find where to ask a follow-up: its channel, or a DM with the person."""
+        if self.resolve_channel is None:
+            return None
+        user_id = item.get("user_id")
+        if item.get("dm_with") and not user_id:
+            user_id = self.user_ids.get(item["dm_with"].lower())
+        channel_id = None if item.get("dm_with") and user_id else item.get("channel_id")
+        try:
+            return await self.resolve_channel(channel_id, user_id)
+        except Exception as error:
+            print(f"Couldn't find where to follow up with @{item['username']}: {error!r}")
+            return None
+
+    async def _bedtime_reminder(self, now: datetime) -> None:
+        """Remind NOVA it's bedtime in the channel she was last talking in."""
+        self.sleep.mark_reminded(now)
+        channel = self._last_channel
+        if channel is None:
+            # Nobody's been talking to her, so she just goes to bed.
+            self.sleep.go_to_sleep()
+            print("NOVA went to sleep.")
+            self.update_presence()
+            return
+
+        first = self.sleep.reminders == 1
+        clock = now.strftime("%H:%M")
+        if first:
+            situation = (
+                f"(It's {clock}, your bedtime. If people are around you can say a quick "
+                "goodnight, then call go_to_sleep. If you're in the middle of something, "
+                "you can stay up a little longer.)"
+            )
+        else:
+            situation = (
+                f"(It's {clock} and you should really be asleep by now. Call go_to_sleep "
+                "unless you're in the middle of a conversation.)"
+            )
+        async with self.model_lock:
+            # Only the first reminder can post, so she doesn't say goodnight repeatedly.
+            await self._respond_with_retries(channel, None, situation, allow_send=first)
+
+    async def _say_good_morning(self, channels: list[discord.TextChannel]) -> None:
+        """Say good morning in whichever channel has been most active lately."""
+        channel = self._most_active_channel(channels)
+        if channel is None:
+            return
+        print(f"NOVA is saying good morning in #{channel}")
+        async with self.model_lock:
+            await self._respond_with_retries(
+                channel,
+                None,
+                "(You just woke up. Say good morning here, short and natural, the way "
+                "you would to friends. You can mention something from your memories or "
+                "from the chat if it fits. Don't make it a big announcement.)",
+            )
+
+    def _most_active_channel(self, channels: list[discord.TextChannel]) -> Optional[discord.TextChannel]:
+        """Return the channel with the most messages from people recently.
+
+        Looks at the last 12 hours, or the last week if it's been quiet.
+        """
+        now = utc_now()
+        for hours in (12, 24 * 7):
+            since = (now - timedelta(hours=hours)).isoformat(timespec="seconds")
+            best, best_count = None, 0
+            for channel in channels:
+                if not channel.permissions_for(channel.guild.me).send_messages:
+                    continue
+                me = f"@{channel.guild.me.name}"
+                count = sum(1 for m in self.get_history(channel) if m["time_sent"] >= since and m["username"] != me)
+                if count > best_count:
+                    best, best_count = channel, count
+            if best is not None:
+                return best
+        return None
+
+    # ----- Quiet channels -------------------------------------------------
+
+    async def check_quiet_channels(self, channels: Iterable[discord.TextChannel]) -> None:
+        """Maybe start a conversation in channels that have gone quiet.
+
+        Called every few minutes by tick(). Each silence gets at most one try,
+        and the model can still decide it has nothing worth saying.
+        """
+        config = self.config.get()
+        if not config.idle_enabled:
+            return
+
+        now = utc_now()
+        self._silence_posts = [t for t in self._silence_posts if now - t < timedelta(days=1)]
+
+        for channel in channels:
+            if len(self._silence_posts) >= config.idle_max_per_day or self.sleep.state != SleepState.AWAKE:
+                return
+            silence = self._quiet_for(channel, config, now)
+            if silence is None:
+                continue
+
+            self._silence_tried[channel.id] = self.get_history(channel)[-1]["time_sent"]
+            hours = silence.total_seconds() / 3600
+            quiet_text = f"{hours:.0f} hours" if hours >= 1.5 else "an hour"
+            print(f"#{channel} has been quiet for {quiet_text}; NOVA is thinking of something to say.")
+
+            async with self.model_lock:
+                acted = await self._respond_with_retries(
+                    channel,
+                    None,
+                    f"(Nobody has said anything here for about {quiet_text}. You can start "
+                    "a conversation if there's something natural to bring up: follow up on "
+                    "something from earlier or from your memories, share a thought, or ask "
+                    "someone how something went. Don't mention that the chat is quiet, and "
+                    'don\'t send generic openers like "hey guys" or "what\'s up". '
+                    "If nothing good comes to mind, do nothing.)",
+                )
+            if acted:
+                self._silence_posts.append(utc_now())
+
+    def _quiet_for(self, channel: discord.TextChannel, config: Config, now: datetime) -> Optional[timedelta]:
+        """Return how long `channel` has been quiet, if NOVA may break the silence now."""
+        history = self.get_history(channel)
+        if not self._may_break_silence(channel, config, history, now):
+            return None
+        last = history[-1]
+        try:
+            silence = now - datetime.fromisoformat(last["time_sent"])
+        except ValueError:
+            return None
+        if silence > timedelta(days=config.idle_active_within_days):
+            return None  # Dead channel; don't revive it.
+
+        # Pick a random wait for each new silence so it doesn't feel scheduled.
+        started, wait_minutes = self._silence_wait.get(channel.id, (None, 0.0))
+        if started != last["time_sent"]:
+            low, high = sorted((config.idle_quiet_minutes_min, config.idle_quiet_minutes_max))
+            wait_minutes = self.rng.uniform(low, high)
+            self._silence_wait[channel.id] = (last["time_sent"], wait_minutes)
+        return silence if silence >= timedelta(minutes=wait_minutes) else None
+
+    def _may_break_silence(self, channel: discord.TextChannel, config: Config, history: list[dict], now: datetime) -> bool:
+        """Check the channel rules for starting a conversation (not the timing)."""
+        if config.idle_channels and channel.name not in config.idle_channels:
+            return False
+        if channel.id in self._waiting or not channel.permissions_for(channel.guild.me).send_messages:
+            return False
+        my_name = f"@{channel.guild.me.name}"
+        # Never talk into silence twice in a row, and only try once per silence.
+        if (
+            not history
+            or history[-1]["username"] == my_name
+            or self._silence_tried.get(channel.id) == history[-1]["time_sent"]
+        ):
+            return False
+        if config.idle_channels:
+            return True
+        # Otherwise only channels NOVA has been chatting in recently.
+        week_ago = (now - timedelta(days=7)).isoformat(timespec="seconds")
+        return any(m["username"] == my_name and m["time_sent"] >= week_ago for m in history)
+
+    # ----- Running the model ----------------------------------------------
+
+    async def _respond_with_retries(
+        self,
+        channel: ChatChannel,
+        message: Optional[discord.Message],
+        situation: str,
+        allow_send: bool = True,
+        reply_only: bool = False,
+    ) -> bool:
+        """Run the model, retrying if anything goes wrong.
+
+        Args:
+            channel: Where NOVA may speak.
+            message: The message being responded to, or None when NOVA is
+                thinking about starting a conversation.
+            situation: Last line of the prompt, telling the model what's going on.
+            allow_send: Whether the model may post a message this time.
+            reply_only: Only offer send_message, so the model has to reply.
+
+        Returns:
+            True if NOVA sent a message or reacted.
+        """
+        config = self.config.get()
+        max_attempts = max(1, config.max_attempts)
+        for attempt in range(1, max_attempts + 1):
+            actions: list[str] = []  # Things people can see: messages, reactions, GIFs.
+            try:
+                return await self._respond_once(channel, message, situation, actions, config, allow_send, reply_only)
+            except Exception as error:
+                print(f"AI error in #{channel} (attempt {attempt}/{max_attempts}): {error!r}")
+                if actions:
+                    # It already said or reacted something; retrying would repeat it.
+                    print("NOVA already responded, so not retrying.")
+                    return True
+                if attempt == max_attempts:
+                    print("Giving up on this message.")
+                    return False
+                delays = config.retry_delays_seconds
+                delay = delays[min(attempt, len(delays)) - 1]
+                print(f"Retrying in {delay}s...")
+                # The connection or model may be what broke, so start fresh.
+                await self.disconnect()
+                await asyncio.sleep(delay)
+        return False
+
+    async def _respond_once(
+        self,
+        channel: ChatChannel,
+        message: Optional[discord.Message],
+        situation: str,
+        actions: list[str],
+        config: Config,
+        allow_send: bool,
+        reply_only: bool,
+    ) -> bool:
+        """Run the model once. Returns True if NOVA did something people can see."""
+        model = await self.get_model(config)
+        images_note = IMAGES_VISIBLE_NOTE if self._model_can_see else IMAGES_HIDDEN_NOTE
+        gif_note = f"\n{GIF_NOTE}" if _gifs_available(config) else ""
+        chat = lms.Chat(f"{self.persona(config)}\n\n{TOOL_INSTRUCTIONS}\n\n{images_note}{gif_note}")
+        history = self.get_history(channel)[-config.history_length :]
+        image_numbers, image_handles = await self._prepare_images(history, config, f"@{my_name_in(channel)}")
+        chat.add_user_message(self._build_prompt(channel, config, history, image_numbers, situation), images=image_handles)
+
+        chat_tools = ChatTools(self, channel, message, actions, config, history)
+        tools = [chat_tools.send_message] if reply_only else self._make_tools(chat_tools, config, allow_send)
+
+        # Keep what the model wrote, to show in the console if she stays quiet.
+        written: list[str] = []
+
+        def keep_text(response: Any) -> None:
+            if getattr(response, "role", "") == "assistant":
+                text = "".join(getattr(part, "text", "") for part in getattr(response, "content", []))
+                if text.strip():
+                    written.append(text.strip())
+
+        timeout = config.generation_timeout_seconds
+        try:
+            await asyncio.wait_for(
+                model.act(chat, tools, max_prediction_rounds=MAX_ROUNDS, on_message=keep_text), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"generation took longer than {timeout}s") from None
+
+        if not actions:
+            await self._handle_unsent_text(channel, written, chat_tools if allow_send else None, config)
+        return bool(actions)
+
+    async def _handle_unsent_text(
+        self, channel: ChatChannel, written: list[str], chat_tools: Optional[ChatTools], config: Config
+    ) -> None:
+        """The model didn't use a tool: post its plain-text reply, or log that it stayed quiet."""
+        if not written:
+            print(f"NOVA chose not to say anything in #{channel}")
+            return
+        answer = final_answer(written[-1])
+        can_post = chat_tools is not None and self.sleep.state != SleepState.ASLEEP
+        if chat_tools is not None and can_post and config.send_plain_text_replies and looks_like_reply(answer):
+            # The model wrote its reply instead of using send_message.
+            await chat_tools.send_message(content=answer)
+            print(f"NOVA wrote her reply as plain text in #{channel}; posted it for her.")
+            return
+        shown = (answer or written[-1])[-300:].replace("\n", " ")
+        print(f"NOVA chose not to say anything in #{channel}")
+        print(f"  (she wrote, without sending: {shown!r})")
+
+    def persona(self, config: Config) -> str:
+        """Return her system prompt plus her tastes ("about me") from config.yaml."""
+        about_me = config.about_me.strip()
+        return config.system_prompt.strip() + (f"\n\nAbout you:\n{about_me}" if about_me else "")
+
+    async def disconnect(self) -> None:
+        """Close the LM Studio connection; the next request reconnects."""
+        try:
+            await self._exit_stack.aclose()
+        except Exception:
+            pass  # A broken connection can fail to close; it's discarded anyway.
+        self._exit_stack = AsyncExitStack()
+        self._client = None
+        self._client_host = None
+
+    async def get_model(self, config: Optional[Config] = None) -> Any:
+        """Get the model to use right now, picking up model changes in LM Studio."""
+        config = config or self.config.get()
+        host = config.lm_studio_host
+
+        if self._client is not None and host != self._client_host:
+            print(f"LM Studio address changed to {host or 'automatic'}, reconnecting.")
+            await self.disconnect()
+        if self._client is None:
+            self._client = await self._exit_stack.enter_async_context(lms.AsyncClient(host))
+            self._client_host = host
+            print(f"Connected to LM Studio at {self._client.api_host}")
+        model = await self._client.llm.model(config.lm_studio_model)
+
+        if model.identifier != self._model_name:
+            if self._model_name is None:
+                print(f"Using LM Studio model: {model.identifier}")
+            else:
+                print(f"LM Studio model changed: {self._model_name} -> {model.identifier}")
+            self._model_name = model.identifier
+            await self._check_model(model)
+        return model
+
+    async def _check_model(self, model: Any) -> None:
+        """Find out whether a newly loaded model can see images and use tools."""
+        try:
+            info = await model.get_info()
+            self._model_can_see = bool(getattr(info, "vision", False))
+            uses_tools = bool(getattr(info, "trained_for_tool_use", True))
+        except Exception:
+            self._model_can_see, uses_tools = False, True
+        print(f"  Can see images: {'yes' if self._model_can_see else 'no'}")
+        if not uses_tools:
+            print("  Warning: this model isn't trained for tool use, so it may never reply.")
+
+    async def _prepare_images(self, history: list[dict], config: Config, my_username: str) -> tuple[dict[str, int], list]:
+        """Upload images posted since NOVA's last message to LM Studio.
+
+        Older images aren't attached again, so she doesn't keep talking about
+        a picture she's already responded to.
+
+        Returns:
+            A map from image path to its number in the prompt ([image 1] is the
+            oldest one attached), and the image handles to attach.
+        """
+        client = self._client
+        if client is None or not self._model_can_see or config.max_images <= 0:
+            return {}, []
+
+        numbers: dict[str, int] = {}
+        handles = []
+        for path in _new_image_paths(history, my_username, config.max_images):
+            try:
+                handles.append(await client.prepare_image(path))
+            except Exception as error:
+                print(f"Couldn't send image {path.name} to LM Studio: {error!r}")
+                continue
+            numbers[path.relative_to(PROJECT_DIR).as_posix()] = len(handles)
+        return numbers, handles
+
+    def _build_prompt(
+        self,
+        channel: ChatChannel,
+        config: Config,
+        history: list[dict],
+        image_numbers: dict[str, int],
+        situation: str,
+    ) -> str:
+        """Put memories, people notes and the recent conversation into one prompt."""
+        dm_with = dm_partner(channel)
+        my_name = my_name_in(channel)
+        local = datetime.now()
+        sleep_note = self.sleep.prompt_note()
+        people_lines = self._people_lines(config, history, my_name, dm_with, local)
+        history_lines = [
+            format_message(m, my_name, image_numbers, self._model_can_see, number) for number, m in enumerate(history, start=1)
+        ]
+        return "\n".join(
+            [
+                *_where(channel, dm_with),
+                f"Current time (UTC): {utc_now().isoformat(timespec='seconds')}",
+                f"Your local time: {local:%A %H:%M}",
+                f"Your username: @{my_name}",
+                *self._about_you(config, local),
+                "",
+                "Your memories:",
+                *self._memory_lines(config, dm_with),
+                "",
+                *(["People in this chat you know:", *people_lines, ""] if people_lines else []),
+                "Chat log, oldest first (times in UTC):",
+                *(history_lines or ["(no messages)"]),
+                "",
+                *([sleep_note, ""] if sleep_note else []),
+                situation,
+            ]
+        )
+
+    def _memory_lines(self, config: Config, dm_with: Optional[str]) -> list[str]:
+        memories = [
+            m for m in self.memory.fetch_memories(order_by="importance DESC, updated_at DESC") if can_see_memory(m, dm_with)
+        ][: config.memories_in_prompt]
+        return [memory_line(m) for m in memories] or ["(no memories yet)"]
+
+    def _about_you(self, config: Config, local: datetime) -> list[str]:
+        """Her mood and Discord status, for the prompt."""
+        lines = []
+        if config.mood_enabled:
+            lines.append(self.mood.prompt_line(local, self.hours_to_bedtime(config, local), self.sleepy()))
+        if self.status.text and self.sleep.state != SleepState.ASLEEP:
+            lines.append(f"Your Discord status: {self.status.text} (that's what you're doing right now)")
+        return lines
+
+    def _people_lines(
+        self, config: Config, history: list[dict], my_name: str, dm_with: Optional[str], local: datetime
+    ) -> list[str]:
+        if not config.people_enabled:
+            return []
+        people = people_in(reversed(history), my_name)  # Most recent speakers first.
+        return self.people.describe(people, dm_with, local, config.people_in_prompt)
+
+    def _make_tools(self, chat_tools: ChatTools, config: Config, allow_send: bool) -> list[Callable]:
+        """Build the tools the model can use in a channel."""
+        channel = chat_tools.channel
+        dm_with = dm_partner(channel)
+        tools: list[Callable] = []
+        if allow_send:
+            tools.append(chat_tools.send_message)
+            if _gifs_available(config):
+                tools.append(chat_tools.send_gif)
+        if chat_tools.message is not None:
+            tools.append(chat_tools.react)
+
+        tools += MemoryTools(self.memory, dm_with, config.dm_memories_private).tools(can_delete=False)
+        planning = PlanningTools(self.people, self.follow_ups, self.user_ids, channel.id, dm_with)
+        if config.people_enabled:
+            tools.append(planning.note_about_person)
+        if config.follow_ups_enabled:
+            tools.append(planning.add_follow_up)
+
+        sleep_tools = SleepTools(self, config)
+        if config.sleep_enabled and config.sleep_can_change_schedule:
+            tools += [sleep_tools.check_sleep_schedule, sleep_tools.change_sleep_schedule]
+        if self.sleepy():
+            tools.append(sleep_tools.go_to_sleep)
+        return tools
+
+
+def _gifs_available(config: Config) -> bool:
+    return config.gifs_enabled and bool(os.environ.get("GIPHY_API_KEY"))
+
+
+def _situation(message: discord.Message, asked_by: Optional[discord.Message], was_afk: bool) -> str:
+    """Return the last line of the prompt, saying what's going on in the chat."""
+    if asked_by is not None:
+        situation = f"(@{asked_by.author.name} is talking to you. Answer them with send_message.)"
+    else:
+        situation = (
+            f"(The last message is from @{message.author.name}. If you have something "
+            "to add, say it with send_message; react for a quick acknowledgement; or "
+            "stay quiet if the conversation isn't for you.)"
+        )
+    if was_afk:
+        situation = (
+            "(You were away from your phone for a few minutes and just saw these "
+            'messages. You can mention it casually if it fits, like "sorry was afk".)\n' + situation
+        )
+    return situation
+
+
+def _where(channel: ChatChannel, dm_with: Optional[str]) -> list[str]:
+    """Return the first lines of the prompt: which server and channel, or which DM."""
+    if dm_with is None:
+        guild = getattr(channel, "guild", None)
+        return [f"Server: {guild.name if guild else '?'}", f"Channel: #{channel}"]
+    return [
+        f"Private DM with @{dm_with}",
+        "(Only you and them can see this conversation. You can be more personal "
+        "here. Don't repeat private things from here in servers.)",
+    ]
+
+
+def _new_image_paths(history: list[dict], my_username: str, limit: int) -> list[Path]:
+    """Return image files posted since NOVA's last message, oldest first (up to `limit`, newest kept)."""
+    since_last_reply = history
+    for index in range(len(history) - 1, -1, -1):
+        if history[index]["username"] == my_username:
+            since_last_reply = history[index + 1 :]
+            break
+
+    paths: list[Path] = []
+    for stored in reversed(since_last_reply):  # Newest first, so the latest images fit.
+        for image in reversed(stored.get("images") or []):
+            path = PROJECT_DIR / image.get("path", "")
+            if path.is_file() and path not in paths:
+                paths.append(path)
+    return list(reversed(paths[:limit]))

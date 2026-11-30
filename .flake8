@@ -11,7 +11,9 @@ exclude =
     *.egg-info,
     .tox,
     .pytest_cache,
-    .mypy_cache
+    .mypy_cache,
+    .venv-1,
+    docs
 ignore =
     # W503: line break before binary operator (black compatibility)
     W503,
@@ -19,3 +21,5 @@ ignore =
     E203
 per-file-ignores =
     __init__.py:F401
+    # The AI's prompt text has long lines on purpose.
+    constants.py:E501

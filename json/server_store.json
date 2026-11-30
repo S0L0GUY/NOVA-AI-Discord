@@ -1,0 +1,16 @@
+{
+    "NOVA-AI": {
+        "general": [
+            {
+                "username": "@S0L0GUY",
+                "time_sent": "2024-06-01T12:05:35",
+                "content": "This is a test message."
+            },
+            {
+                "username": "@S0L0GUY",
+                "time_sent": "2024-06-01T12:06:05",
+                "content": "Hello, World!"
+            }
+        ]
+    }
+}
