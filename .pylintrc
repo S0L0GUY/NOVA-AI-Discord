@@ -1,19 +1,23 @@
-[MASTER]
-ignore=.git,__pycache__,.venv,venv,build,dist
+[MAIN]
+ignore=.git,__pycache__,.venv,.venv-1,venv,build,dist,docs
+ignore-patterns=^\.venv.*
 jobs=1
 
 [MESSAGES CONTROL]
+# Turned off: naming style, missing docstrings (pydocstyle checks those),
+# too-few-public-methods, too-many-arguments, protected-access, TODO comments,
+# and catching broad exceptions (the bot catches errors on purpose so it keeps running).
 disable=
-    C0103,  # invalid-name
-    C0111,  # missing-docstring
-    C0114,  # missing-module-docstring
-    C0115,  # missing-class-docstring
-    C0116,  # missing-function-docstring
-    R0903,  # too-few-public-methods
-    R0913,  # too-many-arguments
-    W0212,  # protected-access
-    W0511,  # fixme
-    W0703,  # broad-except
+    invalid-name,
+    missing-module-docstring,
+    missing-class-docstring,
+    missing-function-docstring,
+    too-few-public-methods,
+    too-many-arguments,
+    too-many-positional-arguments,
+    protected-access,
+    fixme,
+    broad-exception-caught
 
 [FORMAT]
 max-line-length=127
@@ -21,6 +25,7 @@ indent-string='    '
 
 [DESIGN]
 max-args=10
+max-attributes=12
 max-locals=20
 max-returns=6
 max-branches=15

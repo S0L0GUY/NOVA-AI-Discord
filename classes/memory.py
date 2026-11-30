@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Union
 
 FIELDS = ("type", "content", "tags", "created_at", "updated_at", "importance")
 
@@ -59,12 +59,12 @@ def _connect(path) -> Iterator[sqlite3.Connection]:
 class MemoryManager:
     """Manages multi-level memories with SQLite persistence."""
 
-    def __init__(self, db_path: str = "memories.db"):
+    def __init__(self, db_path: Union[str, Path] = "memories.db"):
+        """Open (or create) the memory database at `db_path`."""
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
-            conn.executescript(
-                """
+            conn.executescript("""
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     type TEXT NOT NULL CHECK(type IN ('short_term', 'long_term', 'quick_note')),
@@ -77,8 +77,7 @@ class MemoryManager:
                 CREATE INDEX IF NOT EXISTS idx_type ON memories(type);
                 CREATE INDEX IF NOT EXISTS idx_created ON memories(created_at);
                 CREATE INDEX IF NOT EXISTS idx_importance ON memories(importance);
-                """
-            )
+                """)
 
     # ----- Active memories -------------------------------------------------
 
@@ -93,9 +92,15 @@ class MemoryManager:
         now = _now()
         with _connect(self.db_path) as conn:
             cursor = conn.execute(
-                "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (memory_type.value, content, json.dumps(tags or []), now, now, importance),
+                "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    memory_type.value,
+                    content,
+                    json.dumps(tags or []),
+                    now,
+                    now,
+                    importance,
+                ),
             )
             return cursor.lastrowid  # type: ignore[return-value]
 
@@ -130,9 +135,7 @@ class MemoryManager:
     def get_memory(self, memory_id: int) -> Optional[dict]:
         """Get a specific memory by ID."""
         with _connect(self.db_path) as conn:
-            row = conn.execute(
-                "SELECT * FROM memories WHERE id = ?", (memory_id,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
         return _to_dict(row) if row else None
 
     def search_memories(self, query: str) -> list[dict]:
@@ -140,8 +143,7 @@ class MemoryManager:
         pattern = f"%{query}%"
         with _connect(self.db_path) as conn:
             rows = conn.execute(
-                "SELECT * FROM memories WHERE content LIKE ? OR tags LIKE ? "
-                "ORDER BY updated_at DESC",
+                "SELECT * FROM memories WHERE content LIKE ? OR tags LIKE ? ORDER BY updated_at DESC",
                 (pattern, pattern),
             )
             return [_to_dict(row) for row in rows]
@@ -172,9 +174,7 @@ class MemoryManager:
             )
             return cursor.rowcount > 0
 
-    def delete_memory(
-        self, memory_id: int, archive_db_path: Optional[str] = None
-    ) -> bool:
+    def delete_memory(self, memory_id: int, archive_db_path: Optional[str] = None) -> bool:
         """Archive a memory, then delete it. Returns True if it was deleted.
 
         Archiving is best-effort: if it fails, the memory is still deleted.
@@ -199,9 +199,7 @@ class MemoryManager:
             cursor = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             return cursor.rowcount > 0
 
-    def purge_expired(
-        self, ttl_days_map: Optional[dict] = None, archive_db_path: Optional[str] = None
-    ) -> list[dict]:
+    def purge_expired(self, ttl_days_map: Optional[dict] = None, archive_db_path: Optional[str] = None) -> list[dict]:
         """Archive and delete memories older than their type's TTL.
 
         ttl_days_map maps a memory type string to days; missing types use
@@ -231,9 +229,7 @@ class MemoryManager:
             if created + timedelta(days=ttl_days) > now:
                 continue
             if self.delete_memory(row["id"], archive_db_path):
-                deleted.append(
-                    {k: row[k] for k in ("id", "type", "created_at", "content")}
-                )
+                deleted.append({k: row[k] for k in ("id", "type", "created_at", "content")})
         return deleted
 
     def get_stats(self) -> dict:
@@ -273,35 +269,26 @@ class MemoryManager:
             result.append(memory)
         return result
 
-    def restore_archived_memory(
-        self, archived_id: int, archive_db_path: Optional[str] = None
-    ) -> bool:
+    def restore_archived_memory(self, archived_id: int, archive_db_path: Optional[str] = None) -> bool:
         """Move an archived memory back into the main table (gets a new ID)."""
         archive = self._archive_path(archive_db_path)
         with _connect(archive) as aconn:
-            row = aconn.execute(
-                "SELECT * FROM archived_memories WHERE id = ?", (archived_id,)
-            ).fetchone()
+            row = aconn.execute("SELECT * FROM archived_memories WHERE id = ?", (archived_id,)).fetchone()
         if row is None:
             return False
 
         with _connect(self.db_path) as conn:
             conn.execute(
-                "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO memories (type, content, tags, created_at, updated_at, importance) VALUES (?, ?, ?, ?, ?, ?)",
                 tuple(row[f] for f in FIELDS),
             )
         return self.delete_archived_memory(archived_id, archive)
 
-    def delete_archived_memory(
-        self, archived_id: int, archive_db_path: Optional[str] = None
-    ) -> bool:
+    def delete_archived_memory(self, archived_id: int, archive_db_path: Optional[str] = None) -> bool:
         """Permanently delete an archived memory."""
         try:
             with _connect(self._archive_path(archive_db_path)) as aconn:
-                cursor = aconn.execute(
-                    "DELETE FROM archived_memories WHERE id = ?", (archived_id,)
-                )
+                cursor = aconn.execute("DELETE FROM archived_memories WHERE id = ?", (archived_id,))
                 return cursor.rowcount > 0
         except sqlite3.OperationalError:
             return False
@@ -310,9 +297,7 @@ class MemoryManager:
 
     def _get_row(self, memory_id: int) -> Optional[sqlite3.Row]:
         with _connect(self.db_path) as conn:
-            return conn.execute(
-                "SELECT * FROM memories WHERE id = ?", (memory_id,)
-            ).fetchone()
+            return conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
 
     def _archive_path(self, archive_db_path: Optional[str] = None) -> str:
         """Resolve the archive DB path; relative paths are next to the main DB."""
@@ -327,8 +312,7 @@ class MemoryManager:
 
     @staticmethod
     def _ensure_archive_table(conn: sqlite3.Connection) -> None:
-        conn.execute(
-            """
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS archived_memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 orig_id INTEGER,
@@ -340,5 +324,4 @@ class MemoryManager:
                 importance INTEGER,
                 deleted_at TEXT
             )
-            """
-        )
+            """)

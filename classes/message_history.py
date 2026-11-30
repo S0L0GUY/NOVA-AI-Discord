@@ -1,9 +1,13 @@
+"""Reads and writes the server store: the JSON file of servers, channels and messages."""
+
 import json
 import os
 from typing import Optional
 
 
 class LocalServerReader:
+    """Reads servers, channels and messages from the server store."""
+
     def __init__(self, server_store_location):
         """Initialise local variables."""
         self.LocalServerManager = LocalServerManager(server_store_location)
@@ -21,9 +25,7 @@ class LocalServerReader:
         self.local_server_store = self.LocalServerManager.get_server_copy()
         return self.local_server_store
 
-    def check_presence(
-        self, server: str, channel: Optional[str] = None, message: Optional[int] = None
-    ) -> bool:
+    def check_presence(self, server: str, channel: Optional[str] = None, message: Optional[int] = None) -> bool:
         """Check to see if a server, channel, or message exists (in that order).
 
         Goes down the list to see if something exists, if you are checking a
@@ -66,7 +68,6 @@ class LocalServerReader:
         Returns:
             List: All of the accessible servers
         """
-
         self._update_local_server_copy()
 
         if self.local_server_store:
@@ -82,7 +83,6 @@ class LocalServerReader:
         Returns:
             list: The names of the available channels in the server.
         """
-
         self._update_local_server_copy()
 
         return list(self.local_server_store[server].keys())
@@ -98,7 +98,6 @@ class LocalServerReader:
         Returns:
             Dict: The message stored at the requested position.
         """
-
         self._update_local_server_copy()
 
         return self.local_server_store[server][channel][message_number]
@@ -113,7 +112,6 @@ class LocalServerReader:
         Returns:
             int: The number of messages in the channel.
         """
-
         self._update_local_server_copy()
 
         return len(self.local_server_store[server][channel])
@@ -129,7 +127,6 @@ class LocalServerReader:
         Returns:
             list: Messages from the channel, ordered from oldest to newest.
         """
-
         self._update_local_server_copy()
 
         output = []
@@ -140,7 +137,10 @@ class LocalServerReader:
 
 
 class LocalServerManager:
+    """Reads and changes the server store (a JSON file of servers, channels and messages)."""
+
     def __init__(self, server_store_location):
+        """Open the server store at `server_store_location`."""
         self.server_store_location = server_store_location
         self.local_server_store = self._update_local_server_copy()
 
@@ -161,9 +161,7 @@ class LocalServerManager:
             with open(self.server_store_location, "w", encoding="utf-8") as store_file:
                 json.dump(self.local_server_store, store_file, indent=4)
 
-    def _check_presence(
-        self, server: str, channel: Optional[str] = None, message: Optional[int] = None
-    ) -> bool:
+    def _check_presence(self, server: str, channel: Optional[str] = None, message: Optional[int] = None) -> bool:
         """Check to see if a server, channel, or message exists (in that order).
 
         Goes down the list to see if something exists, if you are checking a
@@ -266,11 +264,7 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = (
-            valid_channel
-            and server_exists
-            and channel in self.local_server_store[server]
-        )
+        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
         if not valid_server or not valid_channel or not server_exists or channel_exists:
             raise RuntimeError("Invalid Format")
 
@@ -293,11 +287,7 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = (
-            valid_channel
-            and server_exists
-            and channel in self.local_server_store[server]
-        )
+        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
         valid_message = (
             isinstance(message_number, dict)
             and isinstance(message_number.get("username"), str)
@@ -343,11 +333,7 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = (
-            valid_channel
-            and server_exists
-            and channel in self.local_server_store[server]
-        )
+        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
         if not server_exists or not channel_exists:
             raise RuntimeError("Invalid Format")
 
@@ -370,18 +356,10 @@ class LocalServerManager:
         valid_server = isinstance(server, str) and bool(server)
         valid_channel = isinstance(channel, str) and bool(channel)
         server_exists = valid_server and server in self.local_server_store
-        channel_exists = (
-            valid_channel
-            and server_exists
-            and channel in self.local_server_store[server]
-        )
-        valid_index = isinstance(message_number, int) and not isinstance(
-            message_number, bool
-        )
+        channel_exists = valid_channel and server_exists and channel in self.local_server_store[server]
+        valid_index = isinstance(message_number, int) and not isinstance(message_number, bool)
         index_exists = (
-            valid_index
-            and channel_exists
-            and message_number in range(len(self.local_server_store[server][channel]))
+            valid_index and channel_exists and message_number in range(len(self.local_server_store[server][channel]))
         )
         if not server_exists or not channel_exists or not index_exists:
             raise RuntimeError("Invalid Format")
@@ -390,8 +368,7 @@ class LocalServerManager:
         self._update_real_server_store()
 
     def delete_database(self) -> None:
-        """
-        Delete the entire server store, including all servers, channels, and messages.
+        """Delete the entire server store, including all servers, channels, and messages.
 
         Raises:
             RuntimeError: If the server store location is invalid.
@@ -401,8 +378,7 @@ class LocalServerManager:
                 json.dump({}, store_file, indent=4)
 
     def upload_server(self, server: dict) -> None:
-        """
-        Upload a server to the server store, replacing any existing server with the same name.
+        """Upload a server to the server store, replacing any existing server with the same name.
 
         Args:
             server (dict): A dictionary representing the server to upload.
