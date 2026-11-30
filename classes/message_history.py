@@ -2,8 +2,6 @@ import json
 import os
 from typing import Optional
 
-from discord import file
-
 
 class LocalServerReader:
     def __init__(self, server_store_location):
