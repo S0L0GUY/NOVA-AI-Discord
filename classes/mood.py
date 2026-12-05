@@ -54,7 +54,12 @@ class Mood:
     """Tracks NOVA's mood. Call the on_* methods as things happen."""
 
     def __init__(self, rng: Optional[random.Random] = None):
-        """Start in a chill mood. `rng` makes the randomness repeatable in tests."""
+        """Start in a chill mood.
+
+        Args:
+            rng (Optional[random.Random]): Random number generator; pass a seeded one
+                to make the randomness repeatable in tests.
+        """
         self.rng = rng or random.Random()
         self._everyday = "chill"
         self._everyday_until: Optional[datetime] = None
@@ -66,11 +71,22 @@ class Mood:
         self.last_chat: Optional[datetime] = None
 
     def on_woken(self, now: datetime) -> None:
-        """Someone woke her up at night."""
+        """Note that someone woke her up at night, which makes her grumpy for a while.
+
+        Args:
+            now (datetime): The current local time.
+        """
         self._set_special("grumpy", now, minutes=45)
 
     def on_chat(self, now: datetime, addressed: bool) -> None:
-        """Someone sent a message she can see."""
+        """Note that someone sent a message she can see.
+
+        Lots of messages aimed at her in a short time make her hyped.
+
+        Args:
+            now (datetime): The current local time.
+            addressed (bool): Whether the message was aimed at her.
+        """
         self.last_chat = now
         if not addressed:
             return
@@ -79,10 +95,15 @@ class Mood:
             self._set_special("hyped", now, minutes=60)
 
     def current(self, now: datetime, hours_to_bedtime: Optional[float], sleepy: bool) -> tuple[str, int]:
-        """Her mood name and energy (0-100) right now.
+        """Return her mood and energy right now.
 
-        hours_to_bedtime: how long until bedtime, if it's within a few hours.
-        sleepy: it's past her bedtime or she was woken up.
+        Args:
+            now (datetime): The current local time.
+            hours_to_bedtime (Optional[float]): Hours until bedtime, if it's within a few hours.
+            sleepy (bool): Whether it's past her bedtime or she was woken up.
+
+        Returns:
+            tuple[str, int]: The mood name (e.g. "chill") and energy from 0 to 100.
         """
         energy = self._energy(now, hours_to_bedtime, sleepy)
         if self._special and self._special_until and now < self._special_until:
@@ -99,7 +120,16 @@ class Mood:
         return self._everyday, energy
 
     def prompt_line(self, now: datetime, hours_to_bedtime: Optional[float], sleepy: bool) -> str:
-        """Describe her mood and energy for the prompt."""
+        """Describe her mood and energy for the prompt.
+
+        Args:
+            now (datetime): The current local time.
+            hours_to_bedtime (Optional[float]): Hours until bedtime, if it's within a few hours.
+            sleepy (bool): Whether it's past her bedtime or she was woken up.
+
+        Returns:
+            str: One line for the prompt.
+        """
         mood, energy = self.current(now, hours_to_bedtime, sleepy)
         return (
             f"Your mood: {mood}, energy {energy}/100 ({MOOD_HINTS[mood]}). Let it show a "
@@ -107,14 +137,44 @@ class Mood:
         )
 
     def typing_speed(self, now: datetime, hours_to_bedtime: Optional[float], sleepy: bool) -> float:
-        """Return how much faster (>1) or slower (<1) than normal she types."""
+        """Return how much faster (>1) or slower (<1) than normal she types.
+
+        Args:
+            now (datetime): The current local time.
+            hours_to_bedtime (Optional[float]): Hours until bedtime, if it's within a few hours.
+            sleepy (bool): Whether it's past her bedtime or she was woken up.
+
+        Returns:
+            float: The typing speed factor for her current mood.
+        """
         return TYPING_SPEED.get(self.current(now, hours_to_bedtime, sleepy)[0], 1.0)
 
     def afk_factor(self, now: datetime, hours_to_bedtime: Optional[float], sleepy: bool) -> float:
-        """Return how much more (>1) or less (<1) likely she is to be away from her phone."""
+        """Return how much more (>1) or less (<1) likely she is to be away from her phone.
+
+        Args:
+            now (datetime): The current local time.
+            hours_to_bedtime (Optional[float]): Hours until bedtime, if it's within a few hours.
+            sleepy (bool): Whether it's past her bedtime or she was woken up.
+
+        Returns:
+            float: The factor for her current mood.
+        """
         return AFK_CHANCE.get(self.current(now, hours_to_bedtime, sleepy)[0], 1.0)
 
     def _energy(self, now: datetime, hours_to_bedtime: Optional[float], sleepy: bool) -> int:
+        """Work out her energy from the time of day, bedtime and sleepiness.
+
+        A random jitter, changed every hour, keeps it from being too predictable.
+
+        Args:
+            now (datetime): The current local time.
+            hours_to_bedtime (Optional[float]): Hours until bedtime, if it's within a few hours.
+            sleepy (bool): Whether it's past her bedtime or she was woken up.
+
+        Returns:
+            int: Energy from 0 to 100.
+        """
         if self._jitter_until is None or now >= self._jitter_until:
             self._jitter = self.rng.uniform(-10, 10)
             self._jitter_until = now + timedelta(hours=1)
@@ -128,6 +188,13 @@ class Mood:
         return int(max(0, min(100, energy)))
 
     def _set_special(self, mood: str, now: datetime, minutes: float) -> None:
+        """Put her in a special mood ("grumpy" or "hyped") for a while.
+
+        Args:
+            mood (str): The mood.
+            now (datetime): The current local time.
+            minutes (float): How long it lasts.
+        """
         self._special = mood
         self._special_until = now + timedelta(minutes=minutes)
 
@@ -136,13 +203,25 @@ class StatusRotation:
     """Picks a Discord status for what she's "doing", changing every so often."""
 
     def __init__(self, rng: Optional[random.Random] = None):
-        """Start with no status. `rng` makes the randomness repeatable in tests."""
+        """Start with no status.
+
+        Args:
+            rng (Optional[random.Random]): Random number generator; pass a seeded one
+                to make the randomness repeatable in tests.
+        """
         self.rng = rng or random.Random()
         self.text: Optional[str] = None
         self._until: Optional[datetime] = None
 
     def due(self, now: datetime) -> bool:
-        """Whether it's time to pick a new status."""
+        """Check whether it's time to pick a new status.
+
+        Args:
+            now (datetime): The current local time.
+
+        Returns:
+            bool: True if there's no status yet or the current one has run its time.
+        """
         return self._until is None or now >= self._until
 
     def pick(
@@ -152,7 +231,18 @@ class StatusRotation:
         minutes_min: float,
         minutes_max: float,
     ) -> Optional[str]:
-        """Choose a new status that fits the hour (not the same as the last one)."""
+        """Choose a new status that fits the hour (not the same as the last one).
+
+        Args:
+            now (datetime): The current local time.
+            options (tuple[tuple[str, int, int], ...]): (text, from hour, until hour)
+                for each status.
+            minutes_min (float): Shortest time to keep the new status.
+            minutes_max (float): Longest time to keep the new status.
+
+        Returns:
+            Optional[str]: The new status, or None if none fits the hour.
+        """
         fitting = [text for text, start, end in options if _in_hours(now.hour, start, end)]
         fresh = [text for text in fitting if text != self.text] or fitting
         self.text = self.rng.choice(fresh) if fresh else None
@@ -167,7 +257,16 @@ class StatusRotation:
 
 
 def _in_hours(hour: int, start: int, end: int) -> bool:
-    """Whether `hour` is in [start, end), wrapping past midnight if start > end."""
+    """Check whether an hour is in [start, end), wrapping past midnight if start > end.
+
+    Args:
+        hour (int): The hour, 0 to 23.
+        start (int): The first hour of the range.
+        end (int): The hour the range ends (not included). Equal to start means all day.
+
+    Returns:
+        bool: True if the hour is in the range.
+    """
     if start == end:
         return True
     if start < end:

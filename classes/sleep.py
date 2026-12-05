@@ -1,10 +1,13 @@
 """NOVA's sleep schedule: when she should be asleep, and whether she is."""
 
 import json
+import logging
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, TypeAlias, Union
+
+log = logging.getLogger(__name__)
 
 DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
@@ -14,13 +17,22 @@ WEEKENDS = ("friday", "saturday")
 # {day: (bedtime, wake-up time)} for the night that starts on that day.
 Schedule = dict[str, tuple[time, time]]
 # Looks up the (bedtime, wake-up time) for the night starting on a date, or None.
-NightLookup = Callable[[date], Optional[tuple[time, time]]]
+NightLookup: TypeAlias = Callable[[date], Optional[tuple[time, time]]]
 
 
 def parse_clock(value) -> time:
     """Read a 24-hour time like "06:00" or "23:30".
 
     YAML turns unquoted times like 06:00 into minutes (360), so that's accepted too.
+
+    Args:
+        value (str | int): The time as text, or as minutes after midnight.
+
+    Returns:
+        time: The time.
+
+    Raises:
+        ValueError: If it isn't a valid time.
     """
     if isinstance(value, int):
         hours, minutes = divmod(value, 60)
@@ -35,10 +47,17 @@ def parse_clock(value) -> time:
 
 
 def night_times(day: date, night: tuple[time, time]) -> tuple[datetime, datetime]:
-    """The actual bedtime and wake-up datetimes for the night starting on `day`.
+    """Return the actual bedtime and wake-up time for the night starting on a day.
 
     Bedtimes before noon count as after midnight, so friday = ("00:00", "09:00")
     means midnight at the end of Friday until 9am Saturday.
+
+    Args:
+        day (date): The day the night starts on.
+        night (tuple[time, time]): (bedtime, wake-up time) as clock times.
+
+    Returns:
+        tuple[datetime, datetime]: The bedtime and wake-up time.
     """
     bed, wake = night
     bedtime = datetime.combine(day, bed)
@@ -47,12 +66,21 @@ def night_times(day: date, night: tuple[time, time]) -> tuple[datetime, datetime
     return bedtime, datetime.combine(day + timedelta(days=1), wake)
 
 
-def sleep_window(nights, now: datetime) -> Optional[tuple[datetime, datetime]]:
-    """Return (bedtime, wake-up time) if `now` is during a scheduled night, else None.
+def sleep_window(nights: Union[Schedule, NightLookup], now: datetime) -> Optional[tuple[datetime, datetime]]:
+    """Return the scheduled night `now` falls in, if any.
 
-    `nights` is a Schedule dict, or a function giving the night for a date.
+    Args:
+        nights (Schedule | Callable[[date], Optional[tuple[time, time]]]): A
+            Schedule dict, or a function giving the night for a date.
+        now (datetime): The current local time.
+
+    Returns:
+        Optional[tuple[datetime, datetime]]: (bedtime, wake-up time), or None if
+        it isn't night time.
     """
-    lookup = nights if callable(nights) else (lambda day: nights.get(DAYS[day.weekday()]))
+    lookup: NightLookup = (
+        nights if callable(nights) else (lambda day: nights.get(DAYS[day.weekday()]))
+    )
     for days_back in (1, 0):
         day = (now - timedelta(days=days_back)).date()
         night = lookup(day)
@@ -65,7 +93,17 @@ def sleep_window(nights, now: datetime) -> Optional[tuple[datetime, datetime]]:
 
 
 def tonight(now: datetime, window: Optional[tuple[datetime, datetime]]) -> date:
-    """The date "tonight" refers to: the night under way, or the one starting today."""
+    """Return the date "tonight" refers to: the night under way, or the one starting today.
+
+    Before 5am with no night under way, that's still yesterday's night.
+
+    Args:
+        now (datetime): The current local time.
+        window (Optional[tuple[datetime, datetime]]): (bedtime, wake-up time) of the night under way, or None.
+
+    Returns:
+        date: The day tonight's night starts on.
+    """
     if window is not None:
         bedtime = window[0]
         return bedtime.date() - timedelta(days=1 if bedtime.time() < time(12) else 0)
@@ -75,7 +113,19 @@ def tonight(now: datetime, window: Optional[tuple[datetime, datetime]]) -> date:
 
 
 def _parse_change(bedtime: str, wake_up: str) -> Union[str, None, list[str]]:
-    """Read a schedule change: "default", None (no bedtime), or [bedtime, wake-up]."""
+    """Read a schedule change.
+
+    Args:
+        bedtime (str): "HH:MM", "none" (no bedtime) or "default", in lowercase.
+        wake_up (str): "HH:MM" or "default", in lowercase.
+
+    Returns:
+        Union[str, None, list[str]]: "default" to go back to the normal schedule,
+        None for no bedtime, or [bedtime, wake-up time] as "HH:MM".
+
+    Raises:
+        ValueError: If a time can't be understood.
+    """
     if bedtime == "default" or wake_up == "default":
         return "default"
     if bedtime in ("none", "no", "skip", "off"):
@@ -92,7 +142,11 @@ class SleepPlan:
     """
 
     def __init__(self, path: Path):
-        """Load NOVA's schedule changes from `path` (a JSON file), if it exists."""
+        """Load NOVA's schedule changes from a JSON file, if it exists.
+
+        Args:
+            path (Path): Where her schedule changes are saved.
+        """
         self.path = Path(path)
         self.nights: dict[str, Optional[list[str]]] = {}
         self.dates: dict[str, Optional[list[str]]] = {}
@@ -103,10 +157,21 @@ class SleepPlan:
         except FileNotFoundError:
             pass
         except (OSError, ValueError, AttributeError) as error:
-            print(f"Couldn't read {self.path.name}, ignoring NOVA's schedule changes: {error}")
+            log.warning("Couldn't read %s, ignoring NOVA's schedule changes: %s", self.path.name, error)
 
     def night_for(self, day: date, base: Schedule) -> Optional[tuple[time, time]]:
-        """The (bedtime, wake-up time) for the night starting on `day`, or None."""
+        """Return the night starting on a day, with NOVA's changes applied.
+
+        Changes for that exact date win over changes for that weekday, which win
+        over the schedule in config.yaml.
+
+        Args:
+            day (date): The day the night starts on.
+            base (Schedule): The schedule from config.yaml.
+
+        Returns:
+            Optional[tuple[time, time]]: (bedtime, wake-up time), or None for no bedtime.
+        """
         for overrides, key in ((self.dates, day.isoformat()), (self.nights, DAYS[day.weekday()])):
             if key in overrides:
                 times = overrides[key]
@@ -121,11 +186,21 @@ class SleepPlan:
         now: datetime,
         window: Optional[tuple[datetime, datetime]],
     ) -> str:
-        """Change the schedule. Returns a sentence describing what changed.
+        """Change the schedule and save it.
 
-        nights: "tonight", a day ("friday"), "weeknights", "weekends" or "every night".
-        bedtime/wake_up: "HH:MM", or bedtime "none" to not sleep, or both
-        "default" to go back to the normal schedule.
+        Args:
+            nights (str): "tonight", a day ("friday"), "weeknights", "weekends" or "every night".
+            bedtime (str): "HH:MM", "none" to not sleep, or "default".
+            wake_up (str): "HH:MM", or "default" (either one "default" goes back to
+                the normal schedule).
+            now (datetime): The current local time.
+            window (Optional[tuple[datetime, datetime]]): (bedtime, wake-up time) of the night under way, or None.
+
+        Returns:
+            str: A sentence describing what changed, for NOVA.
+
+        Raises:
+            ValueError: If `nights` or a time can't be understood.
         """
         which = nights.strip().lower()
         times = _parse_change(bedtime.strip().lower(), wake_up.strip().lower())
@@ -148,7 +223,20 @@ class SleepPlan:
     def _targets(
         self, which: str, now: datetime, window: Optional[tuple[datetime, datetime]]
     ) -> tuple[dict[str, Optional[list[str]]], list[str]]:
-        """Which overrides to change for `which`: (dates or nights, keys)."""
+        """Work out which overrides to change.
+
+        Args:
+            which (str): "tonight", a day, "weeknights", "weekends" or "every night", in lowercase.
+            now (datetime): The current local time.
+            window (Optional[tuple[datetime, datetime]]): (bedtime, wake-up time) of the night under way, or None.
+
+        Returns:
+            tuple[dict[str, Optional[list[str]]], list[str]]: The overrides to change
+            (by date or by weekday) and the keys in it.
+
+        Raises:
+            ValueError: If `which` isn't one of the options.
+        """
         if which == "tonight":
             return self.dates, [tonight(now, window).isoformat()]
         if which in DAYS:
@@ -163,7 +251,16 @@ class SleepPlan:
         raise ValueError("nights should be tonight, a day like friday, weeknights, weekends or every night")
 
     def describe(self, base: Schedule, now: datetime, window: Optional[tuple[datetime, datetime]]) -> str:
-        """The schedule for the coming week, for NOVA to read."""
+        """Describe the schedule for the coming week, for NOVA to read.
+
+        Args:
+            base (Schedule): The schedule from config.yaml.
+            now (datetime): The current local time.
+            window (Optional[tuple[datetime, datetime]]): (bedtime, wake-up time) of the night under way, or None.
+
+        Returns:
+            str: One line per night, like "friday night: bed 00:00, wake 09:00".
+        """
         lines = []
         first_night = tonight(now, window)
         for offset in range(7):
@@ -178,10 +275,16 @@ class SleepPlan:
         return "\n".join(lines)
 
     def _forget_old_dates(self, now: datetime) -> None:
+        """Drop date-specific changes for nights more than two days ago.
+
+        Args:
+            now (datetime): The current local time.
+        """
         cutoff = (now.date() - timedelta(days=2)).isoformat()
         self.dates = {d: t for d, t in self.dates.items() if d >= cutoff}
 
     def _save(self) -> None:
+        """Write the schedule changes to their JSON file, creating its folder if needed."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps({"nights": self.nights, "dates": self.dates}, indent=4), encoding="utf-8")
 
@@ -215,10 +318,18 @@ class SleepCycle:
         force_after_minutes: float,
         stay_awake_minutes: float,
     ) -> Optional[str]:
-        """Move to the right state for `now`.
+        """Move to the right state for the current time.
 
-        Returns what happened, if anything: "asleep_on_start", "bedtime", "bedtime_moved", "fell_asleep",
-        "dozed_off", or "woke_up".
+        Args:
+            now (datetime): The current local time.
+            window (Optional[tuple[datetime, datetime]]): (bedtime, wake-up time) of the night under way, or None.
+            force_after_minutes (float): How long after bedtime she falls asleep anyway.
+            stay_awake_minutes (float): How long she stays up after being woken, once
+                the chat goes quiet.
+
+        Returns:
+            Optional[str]: What happened, if anything: "asleep_on_start", "bedtime",
+            "bedtime_moved", "fell_asleep", "dozed_off" or "woke_up".
         """
         first_update = not self._started
         self._started = True
@@ -240,7 +351,15 @@ class SleepCycle:
         return None
 
     def _night_over(self, now: datetime) -> str:
-        """The sleep window ended: back to awake. Returns "woke_up" or "bedtime_moved"."""
+        """Go back to awake because the sleep window ended.
+
+        Args:
+            now (datetime): The current local time.
+
+        Returns:
+            str: "woke_up" after a real night's sleep, or "bedtime_moved" if the night
+            ended early because she moved her bedtime.
+        """
         previous = self.window
         slept = self.state in (SleepState.ASLEEP, SleepState.WOKEN)
         self.state = SleepState.AWAKE
@@ -254,7 +373,15 @@ class SleepCycle:
         return "bedtime_moved"
 
     def _night_starts(self, now: datetime, first_update: bool) -> str:
-        """The sleep window started: bedtime (or asleep, if the bot just started)."""
+        """Start the night: bedtime, or straight to asleep if the bot just started.
+
+        Args:
+            now (datetime): The current local time.
+            first_update (bool): Whether this is the first update since the bot started.
+
+        Returns:
+            str: "asleep_on_start" or "bedtime".
+        """
         if first_update:  # Bot started in the middle of the night.
             self.state = SleepState.ASLEEP
             return "asleep_on_start"
@@ -265,7 +392,16 @@ class SleepCycle:
         return "bedtime"
 
     def on_message(self, now: datetime, pinged: bool) -> str:
-        """Note a message from someone. Returns "ignore", "woken" or "ok"."""
+        """Note a message from someone.
+
+        Args:
+            now (datetime): The current local time.
+            pinged (bool): Whether the message pings her (which wakes her up).
+
+        Returns:
+            str: "ignore" if she's asleep and wasn't pinged, "woken" if it woke her
+            up, otherwise "ok".
+        """
         if self.state == SleepState.ASLEEP:
             if not pinged:
                 return "ignore"
@@ -276,7 +412,15 @@ class SleepCycle:
         return "ok"
 
     def reminder_due(self, now: datetime, every_minutes: float) -> bool:
-        """Whether it's time to remind her to go to sleep again."""
+        """Check whether it's time to remind her to go to sleep again.
+
+        Args:
+            now (datetime): The current local time.
+            every_minutes (float): Minutes between reminders.
+
+        Returns:
+            bool: True if it's bedtime and a reminder is due.
+        """
         if self.state != SleepState.BEDTIME:
             return False
         if self.last_reminder is None:
@@ -284,19 +428,31 @@ class SleepCycle:
         return now - self.last_reminder >= timedelta(minutes=every_minutes)
 
     def mark_reminded(self, now: datetime) -> None:
-        """Note that NOVA was just reminded it's bedtime."""
+        """Note that NOVA was just reminded it's bedtime.
+
+        Args:
+            now (datetime): The current local time.
+        """
         self.last_reminder = now
         self.reminders += 1
 
     def go_to_sleep(self) -> bool:
-        """She decided to sleep. Returns False if it's not night time."""
+        """Fall asleep because she decided to.
+
+        Returns:
+            bool: True if she fell asleep, False if it isn't night time.
+        """
         if self.state in (SleepState.BEDTIME, SleepState.WOKEN):
             self.state = SleepState.ASLEEP
             return True
         return False
 
     def prompt_note(self) -> str:
-        """A line for the prompt describing how awake she is, or "" when awake."""
+        """Describe how awake she is, for the prompt.
+
+        Returns:
+            str: A line about being sleepy or just woken up, or "" when awake.
+        """
         if self.state == SleepState.BEDTIME and self.window:
             bedtime = self.window[0].strftime("%H:%M")
             return (

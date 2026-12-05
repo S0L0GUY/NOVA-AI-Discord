@@ -1,8 +1,10 @@
 """The AI side of NOVA: decides whether to reply to a message and uses tools to act."""
 
 import asyncio
+import logging
 import os
 import random
+import time
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +21,7 @@ from classes.agent_helpers import (
     format_message,
     looks_like_reply,
     memory_line,
+    mentions_self,
     my_name_in,
     people_in,
     save_json,
@@ -30,6 +33,7 @@ from classes.dreams import Dreamer
 from classes.followups import FollowUps
 from classes.memory import MemoryManager
 from classes.mood import Mood, StatusRotation
+from classes.ollama_backend import OllamaChat, OllamaClient
 from classes.people import People
 from classes.sleep import SleepCycle, SleepPlan, SleepState, sleep_window
 from constants import (
@@ -44,6 +48,8 @@ from constants import (
     STATUS_PATH,
     TOOL_INSTRUCTIONS,
 )
+
+log = logging.getLogger(__name__)
 
 # Finds a channel to post a follow-up in: (channel id, DM user id) -> channel or None.
 ChannelResolver = Callable[[Optional[int], Optional[int]], Awaitable[Optional[ChatChannel]]]
@@ -62,7 +68,7 @@ _SLEEP_EVENTS = {
 
 
 class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA's live state lives here.
-    """Runs the LM Studio model with tools for replying and for memory."""
+    """Runs the LM Studio or Ollama model with tools for replying and for memory."""
 
     def __init__(
         self,
@@ -76,13 +82,18 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """Set up the agent.
 
         Args:
-            memory: The memory store NOVA reads and writes.
-            get_history: Returns the stored messages (oldest first) for a channel.
-            config: config.yaml; LM Studio address, model, prompt and timings come from it.
-            set_presence: Called with (asleep, status text) to update her Discord status.
-            get_conversations: Returns every stored conversation for nightly dreams, as
-                dicts with "key", "label", "dm_with", "channel_id", "my_name", "messages".
-            resolve_channel: Finds the channel to post a follow-up in.
+            memory (MemoryManager): The memory store NOVA reads and writes.
+            get_history (Callable[[Any], list[dict]]): Returns the stored messages
+                (oldest first) for a channel.
+            config (ConfigFile): config.yaml; the AI connection, model, prompt and
+                timings come from it.
+            set_presence (Optional[PresenceSetter]): Called with (asleep, status text)
+                to update her Discord status.
+            get_conversations (Optional[Callable[[], list[dict]]]): Returns every stored
+                conversation for nightly dreams, as dicts with "key", "label", "dm_with",
+                "channel_id", "my_name" and "messages".
+            resolve_channel (Optional[ChannelResolver]): Finds the channel to post a
+                follow-up in.
         """
         self.memory = memory
         self.get_history = get_history
@@ -100,8 +111,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
 
         # The LM Studio connection. The model handles one thing at a time.
         self._exit_stack = AsyncExitStack()
-        self._client: Optional[lms.AsyncClient] = None
-        self._client_host: Optional[str] = None  # Host the client is connected to.
+        self._client: Any = None  # lms.AsyncClient or OllamaClient.
+        self._client_target: Optional[tuple] = None  # What the client is connected to.
+        self._backend_name = "LM Studio"
         self._model_name: Optional[str] = None
         self._model_can_see = False  # Whether the current model accepts images.
         self.model_lock = asyncio.Lock()
@@ -134,18 +146,28 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self._follow_up_times: list[datetime] = []
         self._started = datetime.now()
         self._my_name: Optional[str] = None
+        # IDs of the Discord messages this copy of NOVA sent.
+        self.sent_ids: set[int] = set()
 
     async def __aenter__(self) -> "NovaAgent":
-        """Connect to LM Studio (or try again later if it isn't running yet)."""
+        """Connect to LM Studio or Ollama (or try again later if it isn't running yet).
+
+        Returns:
+            NovaAgent: This agent.
+        """
         try:
             await self.get_model()
         except Exception as error:
-            print(f"Couldn't reach LM Studio yet ({error!r}). Will try again when needed.")
+            log.warning("Couldn't reach %s yet (%r). Will try again when needed.", self.config.get().backend_name, error)
             await self.disconnect()
         return self
 
     async def __aexit__(self, *exc_info) -> None:
-        """Stop everything NOVA's doing and disconnect from LM Studio."""
+        """Stop everything NOVA's doing and disconnect from LM Studio or Ollama.
+
+        Args:
+            *exc_info (Any): The exception being raised, if any (ignored).
+        """
         for task in self._waiting.values():
             task.cancel()
         self.dreams.stop()
@@ -154,7 +176,11 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
     # ----- Receiving messages ---------------------------------------------
 
     def remember_user(self, user: discord.abc.User) -> None:
-        """Note someone's user ID, so "@name" in NOVA's messages can ping them."""
+        """Note someone's user ID, so "@name" in NOVA's messages can ping them.
+
+        Args:
+            user (discord.abc.User): The person.
+        """
         self.user_ids[user.name.lower()] = user.id
 
     def notify(self, message: discord.Message, pinged: bool = False, addressed: bool = False) -> None:
@@ -162,9 +188,13 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
 
         NOVA waits until the channel has been quiet for a moment, then looks
         at everything new at once and decides whether to respond. While she's
-        asleep she ignores messages unless `pinged` (mentioned or replied to).
-        `addressed` means the message is aimed at her (a ping or her name), so
-        she should definitely answer.
+        asleep she ignores messages unless she's pinged.
+
+        Args:
+            message (discord.Message): The new message.
+            pinged (bool): Whether it mentions or replies to her (this can wake her up).
+            addressed (bool): Whether it's aimed at her (a ping or her name), so she
+                should definitely answer.
         """
         now = datetime.now()
         config = self.config.get()
@@ -175,7 +205,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         if woke == "ignore":
             return
         if woke == "woken":
-            print(f"NOVA was woken up by @{message.author.name} in #{message.channel}")
+            log.info("NOVA was woken up by @%s in #%s", message.author.name, message.channel)
             self.mood.on_woken(now)
             self.dreams.stop()  # Stop dreaming so she can answer.
             self.update_presence()
@@ -197,7 +227,13 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self._waiting[channel_id] = asyncio.create_task(self._respond_after_pause(channel_id))
 
     def _maybe_go_afk(self, channel_id: int, config: Config, now: datetime) -> None:
-        """Sometimes NOVA doesn't see new messages for a few minutes, like a person."""
+        """Sometimes NOVA doesn't see new messages for a few minutes, like a person.
+
+        Args:
+            channel_id (int): The channel the messages are in.
+            config (Config): The current settings (for the chance and how long).
+            now (datetime): The current local time.
+        """
         if self.sleep.state != SleepState.AWAKE or config.texting_afk_chance <= 0:
             return
         chance = config.texting_afk_chance
@@ -208,9 +244,18 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         low, high = sorted((config.texting_afk_minutes_min, config.texting_afk_minutes_max))
         minutes = self.rng.uniform(low, high)
         self._afk_until[channel_id] = now + timedelta(minutes=minutes)
-        print(f"NOVA is away from her phone for {minutes:.0f} min before seeing the new messages.")
+        log.info("NOVA is away from her phone for %.0f min before seeing the new messages.", minutes)
 
     async def _respond_after_pause(self, channel_id: int) -> None:
+        """Wait for the chat to settle, then let NOVA respond to the newest message.
+
+        Skips messages she's already handled or that another copy of the bot
+        already answered. If someone asked her directly and she didn't answer,
+        she's asked once more.
+
+        Args:
+            channel_id (int): The channel to respond in.
+        """
         pause = self.config.get().reading_pause_seconds
         await asyncio.sleep(pause * self.rng.uniform(0.7, 1.3))
         afk_until = self._afk_until.get(channel_id)
@@ -227,12 +272,15 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             self._handled[channel_id] = message.id
             asked_by = self._addressed.pop(channel_id, None)
             channel = cast(ChatChannel, message.channel)
+            if self.answered_since(channel, message.id):
+                log.warning("NOVA already answered in #%s (another copy of the bot?); skipping.", channel)
+                return
 
             situation = _situation(message, asked_by, was_afk=afk_until is not None)
             acted = await self._respond_with_retries(channel, message, situation)
 
             if asked_by is not None and not acted and self.config.get().always_reply_when_addressed:
-                print(f"NOVA didn't answer @{asked_by.author.name}; asking her again.")
+                log.info("NOVA didn't answer @%s; asking her again.", asked_by.author.name)
                 await self._respond_with_retries(
                     channel,
                     message,
@@ -241,14 +289,35 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                     reply_only=True,
                 )
 
+    def answered_since(self, channel: ChatChannel, message_id: int) -> bool:
+        """Check whether a message from NOVA that this copy didn't send came after a message.
+
+        That happens when a second copy of the bot is running with the same token.
+
+        Args:
+            channel (ChatChannel): The channel to check.
+            message_id (int): The Discord ID of the message being responded to.
+
+        Returns:
+            bool: True if another copy of NOVA already replied.
+        """
+        me = f"@{my_name_in(channel)}"
+        return any(
+            m["username"] == me and (m.get("id") or 0) > message_id and m.get("id") not in self.sent_ids
+            for m in self.get_history(channel)
+        )
+
     # ----- Every minute: sleep, status, follow-ups, dreams, quiet channels --
 
     async def tick(self, channels: list[discord.TextChannel]) -> None:
-        """Call once a minute.
+        """Do NOVA's regular jobs. Call once a minute.
 
         Handles bedtime, waking up, good mornings, her Discord status,
         follow-ups, dreams, and starting conversations in quiet channels
-        (every 5 minutes).
+        (every 5 minutes), then saves her state for the dashboard.
+
+        Args:
+            channels (list[discord.TextChannel]): Every server text channel she's in.
         """
         config = self.config.get()
         now = datetime.now()
@@ -275,12 +344,17 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self._write_status(config)
 
     def _update_sleep(self, config: Config, now: datetime) -> None:
-        """Move NOVA between awake and asleep, and react to the change."""
+        """Move NOVA between awake and asleep, and react to the change.
+
+        Args:
+            config (Config): The current settings.
+            now (datetime): The current local time.
+        """
         window = self._sleep_window(config, now)
         event = self.sleep.update(now, window, config.sleep_force_after_minutes, config.sleep_stay_awake_minutes)
         if event is None:
             return
-        print(_SLEEP_EVENTS[event])
+        log.info(_SLEEP_EVENTS[event])
         if event == "woke_up":
             self.status.clear()  # Pick a fresh morning status.
             if self.rng.random() < config.sleep_good_morning_chance:
@@ -290,7 +364,12 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             self.update_presence()
 
     def _update_status(self, config: Config, now: datetime) -> None:
-        """Change what her Discord status says she's doing every so often."""
+        """Change what her Discord status says she's doing every so often.
+
+        Args:
+            config (Config): The current settings.
+            now (datetime): The current local time.
+        """
         if not config.status_enabled:
             if self.status.text is not None:
                 self.status.clear()
@@ -304,7 +383,11 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             self.update_presence()
 
     def _write_status(self, config: Config) -> None:
-        """Save NOVA's current state for the dashboard (dashboard.py)."""
+        """Save NOVA's current state for the dashboard (dashboard.py).
+
+        Args:
+            config (Config): The current settings.
+        """
         now = datetime.now()
         mood: Optional[str] = None
         energy: Optional[int] = None
@@ -323,7 +406,8 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             "energy": energy,
             "discord_status": "💤 sleeping" if asleep else self.status.text,
             "model": self._model_name,
-            "lm_studio": self._client.api_host if self._client else None,
+            "lm_studio": f"{self._backend_name} · {self._client.api_host}" if self._client else None,
+            "backend": self._backend_name,
             "can_see_images": self._model_can_see,
             "dreaming": self.dreams.running,
             "thinking": self.model_lock.locked(),
@@ -332,17 +416,35 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         try:
             save_json(STATUS_PATH, status)
         except OSError as error:
-            print(f"Couldn't write {STATUS_PATH.name}: {error}")
+            log.warning("Couldn't write %s: %s", STATUS_PATH.name, error)
 
     def _sleep_window(self, config: Config, now: datetime) -> Optional[tuple[datetime, datetime]]:
-        """Return the night `now` falls in, using config.yaml plus NOVA's own changes."""
+        """Return the night `now` falls in, using config.yaml plus NOVA's own changes.
+
+        Args:
+            config (Config): The current settings.
+            now (datetime): The current local time.
+
+        Returns:
+            Optional[tuple[datetime, datetime]]: (bedtime, wake-up time), or None if
+            it isn't night time or sleep is turned off.
+        """
         if not config.sleep_enabled:
             return None
         base = config.sleep_times()
         return sleep_window(lambda day: self.sleep_plan.night_for(day, base), now)
 
     def hours_to_bedtime(self, config: Config, now: datetime) -> Optional[float]:
-        """Return the hours until her next bedtime, if it's within the next 4 hours."""
+        """Return the hours until her next bedtime, if it's within the next 4 hours.
+
+        Args:
+            config (Config): The current settings.
+            now (datetime): The current local time.
+
+        Returns:
+            Optional[float]: Hours until bedtime (0 if it's already night), or None
+            if bedtime is further away or sleep is turned off.
+        """
         if not config.sleep_enabled:
             return None
         if self.sleep.state != SleepState.AWAKE:
@@ -353,11 +455,19 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         return None
 
     def sleepy(self) -> bool:
-        """Whether it's past her bedtime or she was woken up."""
+        """Check whether it's past her bedtime or she was woken up.
+
+        Returns:
+            bool: True if she's in the bedtime or woken state.
+        """
         return self.sleep.state in (SleepState.BEDTIME, SleepState.WOKEN)
 
     def typing_speed_factor(self) -> float:
-        """How much faster (>1) or slower (<1) than normal she types, from her mood."""
+        """Return how much faster (>1) or slower (<1) than normal she types, from her mood.
+
+        Returns:
+            float: The typing speed factor (1.0 if moods are turned off).
+        """
         config = self.config.get()
         if not config.mood_enabled:
             return 1.0
@@ -373,17 +483,23 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         status = None if asleep else self.status.text
 
         async def update() -> None:
+            """Set her Discord presence, printing any error instead of raising it."""
             try:
                 await set_presence(asleep, status)
             except Exception as error:
-                print(f"Couldn't update NOVA's Discord status: {error!r}")
+                log.warning("Couldn't update NOVA's Discord status: %r", error)
 
         asyncio.create_task(update())
 
     # ----- Follow-ups, bedtime, good morning --------------------------------
 
     async def _send_follow_up(self, config: Config, now: datetime) -> None:
-        """Ask someone about something she planned to follow up on, if one is due."""
+        """Ask someone about something she planned to follow up on, if one is due.
+
+        Args:
+            config (Config): The current settings.
+            now (datetime): The current local time.
+        """
         self._follow_up_times = [t for t in self._follow_up_times if now - t < timedelta(days=1)]
         if len(self._follow_up_times) >= config.follow_ups_max_per_day:
             return
@@ -392,13 +508,13 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             return
         channel = await self._follow_up_channel(item)
         if channel is None:
-            print(f"Couldn't find where to follow up with @{item['username']}; dropped it.")
+            log.warning("Couldn't find where to follow up with @%s; dropped it.", item["username"])
             return
         if channel.id in self._waiting:
             self.follow_ups.items.append(item)  # Busy chat; try again next minute.
             return
 
-        print(f"NOVA is following up with @{item['username']} about: {item['about']}")
+        log.info("NOVA is following up with @%s about: %s", item["username"], item["about"])
         self._follow_up_times.append(now)
         async with self.model_lock:
             await self._respond_with_retries(
@@ -412,7 +528,14 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             )
 
     async def _follow_up_channel(self, item: dict) -> Optional[ChatChannel]:
-        """Find where to ask a follow-up: its channel, or a DM with the person."""
+        """Find where to ask a follow-up: its channel, or a DM with the person.
+
+        Args:
+            item (dict): The follow-up (see FollowUps.add).
+
+        Returns:
+            Optional[ChatChannel]: The channel, or None if it can't be found.
+        """
         if self.resolve_channel is None:
             return None
         user_id = item.get("user_id")
@@ -422,17 +545,24 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         try:
             return await self.resolve_channel(channel_id, user_id)
         except Exception as error:
-            print(f"Couldn't find where to follow up with @{item['username']}: {error!r}")
+            log.warning("Couldn't find where to follow up with @%s: %r", item["username"], error)
             return None
 
     async def _bedtime_reminder(self, now: datetime) -> None:
-        """Remind NOVA it's bedtime in the channel she was last talking in."""
+        """Remind NOVA it's bedtime in the channel she was last talking in.
+
+        If nobody's been talking to her, she just goes to bed. Only the first
+        reminder of the night lets her post (to say goodnight).
+
+        Args:
+            now (datetime): The current local time.
+        """
         self.sleep.mark_reminded(now)
         channel = self._last_channel
         if channel is None:
             # Nobody's been talking to her, so she just goes to bed.
             self.sleep.go_to_sleep()
-            print("NOVA went to sleep.")
+            log.info("NOVA went to sleep.")
             self.update_presence()
             return
 
@@ -454,11 +584,15 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             await self._respond_with_retries(channel, None, situation, allow_send=first)
 
     async def _say_good_morning(self, channels: list[discord.TextChannel]) -> None:
-        """Say good morning in whichever channel has been most active lately."""
+        """Say good morning in whichever channel has been most active lately.
+
+        Args:
+            channels (list[discord.TextChannel]): Every server text channel she's in.
+        """
         channel = self._most_active_channel(channels)
         if channel is None:
             return
-        print(f"NOVA is saying good morning in #{channel}")
+        log.info("NOVA is saying good morning in #%s", channel)
         async with self.model_lock:
             await self._respond_with_retries(
                 channel,
@@ -472,6 +606,13 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """Return the channel with the most messages from people recently.
 
         Looks at the last 12 hours, or the last week if it's been quiet.
+
+        Args:
+            channels (list[discord.TextChannel]): The channels to compare.
+
+        Returns:
+            Optional[discord.TextChannel]: The busiest channel she can post in, or
+            None if nobody has talked in any of them.
         """
         now = utc_now()
         for hours in (12, 24 * 7):
@@ -495,6 +636,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
 
         Called every few minutes by tick(). Each silence gets at most one try,
         and the model can still decide it has nothing worth saying.
+
+        Args:
+            channels (Iterable[discord.TextChannel]): The channels to check.
         """
         config = self.config.get()
         if not config.idle_enabled:
@@ -513,7 +657,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             self._silence_tried[channel.id] = self.get_history(channel)[-1]["time_sent"]
             hours = silence.total_seconds() / 3600
             quiet_text = f"{hours:.0f} hours" if hours >= 1.5 else "an hour"
-            print(f"#{channel} has been quiet for {quiet_text}; NOVA is thinking of something to say.")
+            log.info("#%s has been quiet for %s; NOVA is thinking of something to say.", channel, quiet_text)
 
             async with self.model_lock:
                 acted = await self._respond_with_retries(
@@ -530,7 +674,19 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                 self._silence_posts.append(utc_now())
 
     def _quiet_for(self, channel: discord.TextChannel, config: Config, now: datetime) -> Optional[timedelta]:
-        """Return how long `channel` has been quiet, if NOVA may break the silence now."""
+        """Return how long a channel has been quiet, if NOVA may break the silence now.
+
+        Each silence gets its own random wait, so it doesn't feel scheduled.
+
+        Args:
+            channel (discord.TextChannel): The channel.
+            config (Config): The current settings.
+            now (datetime): The current UTC time (timezone-naive).
+
+        Returns:
+            Optional[timedelta]: How long it's been quiet, or None if she shouldn't
+            speak there now.
+        """
         history = self.get_history(channel)
         if not self._may_break_silence(channel, config, history, now):
             return None
@@ -551,7 +707,17 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         return silence if silence >= timedelta(minutes=wait_minutes) else None
 
     def _may_break_silence(self, channel: discord.TextChannel, config: Config, history: list[dict], now: datetime) -> bool:
-        """Check the channel rules for starting a conversation (not the timing)."""
+        """Check the channel rules for starting a conversation (not the timing).
+
+        Args:
+            channel (discord.TextChannel): The channel.
+            config (Config): The current settings.
+            history (list[dict]): The channel's stored messages, oldest first.
+            now (datetime): The current UTC time (timezone-naive).
+
+        Returns:
+            bool: True if she's allowed to start a conversation there.
+        """
         if config.idle_channels and channel.name not in config.idle_channels:
             return False
         if channel.id in self._waiting or not channel.permissions_for(channel.guild.me).send_messages:
@@ -583,15 +749,15 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """Run the model, retrying if anything goes wrong.
 
         Args:
-            channel: Where NOVA may speak.
-            message: The message being responded to, or None when NOVA is
-                thinking about starting a conversation.
-            situation: Last line of the prompt, telling the model what's going on.
-            allow_send: Whether the model may post a message this time.
-            reply_only: Only offer send_message, so the model has to reply.
+            channel (ChatChannel): Where NOVA may speak.
+            message (Optional[discord.Message]): The message being responded to, or
+                None when NOVA is starting a conversation herself.
+            situation (str): Last line of the prompt, telling the model what's going on.
+            allow_send (bool): Whether the model may post a message this time.
+            reply_only (bool): Only offer send_message, so the model has to reply.
 
         Returns:
-            True if NOVA sent a message or reacted.
+            bool: True if NOVA sent a message or reacted.
         """
         config = self.config.get()
         max_attempts = max(1, config.max_attempts)
@@ -600,17 +766,17 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             try:
                 return await self._respond_once(channel, message, situation, actions, config, allow_send, reply_only)
             except Exception as error:
-                print(f"AI error in #{channel} (attempt {attempt}/{max_attempts}): {error!r}")
+                log.warning("AI error in #%s (attempt %d/%d): %r", channel, attempt, max_attempts, error, exc_info=True)
                 if actions:
                     # It already said or reacted something; retrying would repeat it.
-                    print("NOVA already responded, so not retrying.")
+                    log.info("NOVA already responded, so not retrying.")
                     return True
                 if attempt == max_attempts:
-                    print("Giving up on this message.")
+                    log.error("Giving up on this message in #%s after %d attempts.", channel, max_attempts)
                     return False
                 delays = config.retry_delays_seconds
                 delay = delays[min(attempt, len(delays)) - 1]
-                print(f"Retrying in {delay}s...")
+                log.info("Retrying in %ss...", delay)
                 # The connection or model may be what broke, so start fresh.
                 await self.disconnect()
                 await asyncio.sleep(delay)
@@ -626,11 +792,27 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         allow_send: bool,
         reply_only: bool,
     ) -> bool:
-        """Run the model once. Returns True if NOVA did something people can see."""
+        """Run the model once.
+
+        Args:
+            channel (ChatChannel): Where NOVA may speak.
+            message (Optional[discord.Message]): The message being responded to, or None.
+            situation (str): Last line of the prompt, telling the model what's going on.
+            actions (list[str]): Filled with what she does ("message", "reaction", "gif").
+            config (Config): The current settings.
+            allow_send (bool): Whether the model may post a message this time.
+            reply_only (bool): Only offer send_message.
+
+        Returns:
+            bool: True if NOVA did something people can see.
+
+        Raises:
+            TimeoutError: If the model takes longer than generation_timeout_seconds.
+        """
         model = await self.get_model(config)
         images_note = IMAGES_VISIBLE_NOTE if self._model_can_see else IMAGES_HIDDEN_NOTE
         gif_note = f"\n{GIF_NOTE}" if _gifs_available(config) else ""
-        chat = lms.Chat(f"{self.persona(config)}\n\n{TOOL_INSTRUCTIONS}\n\n{images_note}{gif_note}")
+        chat = self.new_chat(config, f"{self.persona(config)}\n\n{TOOL_INSTRUCTIONS}\n\n{images_note}{gif_note}")
         history = self.get_history(channel)[-config.history_length :]
         image_numbers, image_handles = await self._prepare_images(history, config, f"@{my_name_in(channel)}")
         chat.add_user_message(self._build_prompt(channel, config, history, image_numbers, situation), images=image_handles)
@@ -642,18 +824,17 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         written: list[str] = []
 
         def keep_text(response: Any) -> None:
+            """Keep any text the model writes, to show in the console if she stays quiet.
+
+            Args:
+                response (Any): A message from the model.
+            """
             if getattr(response, "role", "") == "assistant":
                 text = "".join(getattr(part, "text", "") for part in getattr(response, "content", []))
                 if text.strip():
                     written.append(text.strip())
 
-        timeout = config.generation_timeout_seconds
-        try:
-            await asyncio.wait_for(
-                model.act(chat, tools, max_prediction_rounds=MAX_ROUNDS, on_message=keep_text), timeout=timeout
-            )
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"generation took longer than {timeout}s") from None
+        await self.run_model(model, chat, tools, MAX_ROUNDS, config.generation_timeout_seconds, on_message=keep_text)
 
         if not actions:
             await self._handle_unsent_text(channel, written, chat_tools if allow_send else None, config)
@@ -662,80 +843,171 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
     async def _handle_unsent_text(
         self, channel: ChatChannel, written: list[str], chat_tools: Optional[ChatTools], config: Config
     ) -> None:
-        """The model didn't use a tool: post its plain-text reply, or log that it stayed quiet."""
+        """Deal with a model that didn't use a tool.
+
+        Posts its plain-text reply if that's turned on and it looks like a real
+        reply; otherwise logs that she stayed quiet.
+
+        Args:
+            channel (ChatChannel): Where she's talking.
+            written (list[str]): Everything the model wrote, in order.
+            chat_tools (Optional[ChatTools]): Her chat tools, or None if she may not post.
+            config (Config): The current settings.
+        """
         if not written:
-            print(f"NOVA chose not to say anything in #{channel}")
+            log.info("NOVA chose not to say anything in #%s", channel)
             return
         answer = final_answer(written[-1])
+        if mentions_self(answer, my_name_in(channel)):
+            answer = ""  # Text like "[time] @someone: hey NOVA" is the model imagining the chat.
         can_post = chat_tools is not None and self.sleep.state != SleepState.ASLEEP
         if chat_tools is not None and can_post and config.send_plain_text_replies and looks_like_reply(answer):
             # The model wrote its reply instead of using send_message.
             await chat_tools.send_message(content=answer)
-            print(f"NOVA wrote her reply as plain text in #{channel}; posted it for her.")
+            log.info("NOVA wrote her reply as plain text in #%s; posted it for her.", channel)
             return
         shown = (answer or written[-1])[-300:].replace("\n", " ")
-        print(f"NOVA chose not to say anything in #{channel}")
-        print(f"  (she wrote, without sending: {shown!r})")
+        log.info("NOVA chose not to say anything in #%s (she wrote, without sending: %r)", channel, shown)
 
     def persona(self, config: Config) -> str:
-        """Return her system prompt plus her tastes ("about me") from config.yaml."""
+        """Return her system prompt plus her tastes ("about me") from config.yaml.
+
+        Args:
+            config (Config): The current settings.
+
+        Returns:
+            str: The personality part of the system prompt.
+        """
         about_me = config.about_me.strip()
         return config.system_prompt.strip() + (f"\n\nAbout you:\n{about_me}" if about_me else "")
 
     async def disconnect(self) -> None:
-        """Close the LM Studio connection; the next request reconnects."""
+        """Close the LM Studio / Ollama connection; the next request reconnects."""
         try:
             await self._exit_stack.aclose()
         except Exception:
             pass  # A broken connection can fail to close; it's discarded anyway.
         self._exit_stack = AsyncExitStack()
         self._client = None
-        self._client_host = None
+        self._client_target = None
+
+    async def run_model(
+        self, model: Any, chat: Any, tools: list[Callable], rounds: int, timeout: float, **kwargs: Any
+    ) -> None:
+        """Let the model reply and use tools, and stop it properly if NOVA gives up.
+
+        If the reply times out, fails, or is cancelled (e.g. she's woken from a
+        dream or the bot is stopping), the connection is closed. Otherwise LM
+        Studio keeps generating the abandoned reply ("Received unhandled message
+        ... for already closed channel") and her next replies wait behind it.
+
+        Args:
+            model (Any): The model, from get_model.
+            chat (Any): The chat to continue, from new_chat.
+            tools (list[Callable]): The tools the model may call.
+            rounds (int): The most times to ask the model to respond.
+            timeout (float): Seconds before giving up.
+            **kwargs (Any): Passed to ``model.act`` (e.g. on_message).
+
+        Raises:
+            TimeoutError: If the model takes longer than `timeout`.
+        """
+        started = time.monotonic()
+        log.debug("Asking %s (%d tools, up to %d rounds)", getattr(model, "identifier", "the model"), len(tools), rounds)
+        try:
+            await asyncio.wait_for(model.act(chat, tools, max_prediction_rounds=rounds, **kwargs), timeout=timeout)
+            log.info("The model finished in %.1fs", time.monotonic() - started)
+        except BaseException as error:
+            log.debug("The model stopped after %.1fs: %r", time.monotonic() - started, error)
+            await asyncio.shield(self.disconnect())  # Stops the generation on the server too.
+            if isinstance(error, asyncio.TimeoutError):
+                raise TimeoutError(f"generation took longer than {timeout:.0f}s") from None
+            raise
+
+    def new_chat(self, config: Config, system_prompt: str) -> Any:
+        """Start a chat for whichever AI app config.yaml picks.
+
+        Args:
+            config (Config): The current settings.
+            system_prompt (str): The system prompt.
+
+        Returns:
+            Any: An ``lmstudio.Chat`` or an ``OllamaChat``.
+        """
+        return OllamaChat(system_prompt) if config.ai_backend == "ollama" else lms.Chat(system_prompt)
 
     async def get_model(self, config: Optional[Config] = None) -> Any:
-        """Get the model to use right now, picking up model changes in LM Studio."""
-        config = config or self.config.get()
-        host = config.lm_studio_host
+        """Get the model to use right now, picking up model changes in LM Studio or Ollama.
 
-        if self._client is not None and host != self._client_host:
-            print(f"LM Studio address changed to {host or 'automatic'}, reconnecting.")
+        Reconnects if the AI connection in config.yaml changed.
+
+        Args:
+            config (Optional[Config]): The current settings, or None to read them.
+
+        Returns:
+            Any: The model (an LM Studio model handle or an ``OllamaModel``).
+
+        Raises:
+            Exception: If LM Studio or Ollama can't be reached or has no model.
+        """
+        config = config or self.config.get()
+        target = config.backend_target
+        name = config.backend_name
+
+        if self._client is not None and target != self._client_target:
+            log.info("AI connection changed in config.yaml (now %s), reconnecting.", name)
             await self.disconnect()
+            self._model_name = None
         if self._client is None:
-            self._client = await self._exit_stack.enter_async_context(lms.AsyncClient(host))
-            self._client_host = host
-            print(f"Connected to LM Studio at {self._client.api_host}")
-        model = await self._client.llm.model(config.lm_studio_model)
+            if config.ai_backend == "ollama":
+                client: Any = OllamaClient(config.ollama_host, config.ollama_context_length)
+            else:
+                client = lms.AsyncClient(config.lm_studio_host)
+            self._client = await self._exit_stack.enter_async_context(client)
+            self._client_target = target
+            self._backend_name = name
+            log.info("Connected to %s at %s", name, self._client.api_host)
+        model = await self._client.llm.model(config.model_name)
 
         if model.identifier != self._model_name:
             if self._model_name is None:
-                print(f"Using LM Studio model: {model.identifier}")
+                log.info("Using %s model: %s", name, model.identifier)
             else:
-                print(f"LM Studio model changed: {self._model_name} -> {model.identifier}")
+                log.info("%s model changed: %s -> %s", name, self._model_name, model.identifier)
             self._model_name = model.identifier
             await self._check_model(model)
         return model
 
     async def _check_model(self, model: Any) -> None:
-        """Find out whether a newly loaded model can see images and use tools."""
+        """Find out whether a newly loaded model can see images and use tools.
+
+        Args:
+            model (Any): The model.
+        """
         try:
             info = await model.get_info()
             self._model_can_see = bool(getattr(info, "vision", False))
             uses_tools = bool(getattr(info, "trained_for_tool_use", True))
         except Exception:
             self._model_can_see, uses_tools = False, True
-        print(f"  Can see images: {'yes' if self._model_can_see else 'no'}")
+        log.info("  Can see images: %s", "yes" if self._model_can_see else "no")
         if not uses_tools:
-            print("  Warning: this model isn't trained for tool use, so it may never reply.")
+            log.warning("This model isn't trained for tool use, so it may never reply.")
 
     async def _prepare_images(self, history: list[dict], config: Config, my_username: str) -> tuple[dict[str, int], list]:
-        """Upload images posted since NOVA's last message to LM Studio.
+        """Upload images posted since NOVA's last message to LM Studio / Ollama.
 
         Older images aren't attached again, so she doesn't keep talking about
         a picture she's already responded to.
 
+        Args:
+            history (list[dict]): The chat log, oldest first.
+            config (Config): The current settings (for max_images).
+            my_username (str): NOVA's username with @.
+
         Returns:
-            A map from image path to its number in the prompt ([image 1] is the
-            oldest one attached), and the image handles to attach.
+            tuple[dict[str, int], list]: A map from image path to its number in the
+            prompt ([image 1] is the oldest one attached), and the image handles to attach.
         """
         client = self._client
         if client is None or not self._model_can_see or config.max_images <= 0:
@@ -747,7 +1019,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             try:
                 handles.append(await client.prepare_image(path))
             except Exception as error:
-                print(f"Couldn't send image {path.name} to LM Studio: {error!r}")
+                log.warning("Couldn't send image %s to %s: %r", path.name, self._backend_name, error)
                 continue
             numbers[path.relative_to(PROJECT_DIR).as_posix()] = len(handles)
         return numbers, handles
@@ -760,7 +1032,18 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         image_numbers: dict[str, int],
         situation: str,
     ) -> str:
-        """Put memories, people notes and the recent conversation into one prompt."""
+        """Put memories, people notes and the recent conversation into one prompt.
+
+        Args:
+            channel (ChatChannel): Where she's talking.
+            config (Config): The current settings.
+            history (list[dict]): The chat log, oldest first.
+            image_numbers (dict[str, int]): Attached image paths mapped to their numbers.
+            situation (str): Last line of the prompt, telling the model what's going on.
+
+        Returns:
+            str: The prompt.
+        """
         dm_with = dm_partner(channel)
         my_name = my_name_in(channel)
         local = datetime.now()
@@ -790,13 +1073,30 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         )
 
     def _memory_lines(self, config: Config, dm_with: Optional[str]) -> list[str]:
+        """Return her most important memories for the prompt.
+
+        Args:
+            config (Config): The current settings (for memories_in_prompt).
+            dm_with (Optional[str]): The person she's in a DM with, or None in a server.
+
+        Returns:
+            list[str]: One line per memory, or a "(no memories yet)" line.
+        """
         memories = [
             m for m in self.memory.fetch_memories(order_by="importance DESC, updated_at DESC") if can_see_memory(m, dm_with)
         ][: config.memories_in_prompt]
         return [memory_line(m) for m in memories] or ["(no memories yet)"]
 
     def _about_you(self, config: Config, local: datetime) -> list[str]:
-        """Her mood and Discord status, for the prompt."""
+        """Describe her mood and Discord status, for the prompt.
+
+        Args:
+            config (Config): The current settings.
+            local (datetime): The current local time.
+
+        Returns:
+            list[str]: Up to two lines (none if moods and statuses are off).
+        """
         lines = []
         if config.mood_enabled:
             lines.append(self.mood.prompt_line(local, self.hours_to_bedtime(config, local), self.sleepy()))
@@ -807,13 +1107,34 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
     def _people_lines(
         self, config: Config, history: list[dict], my_name: str, dm_with: Optional[str], local: datetime
     ) -> list[str]:
+        """Return what she knows about the people in the chat, for the prompt.
+
+        Args:
+            config (Config): The current settings.
+            history (list[dict]): The chat log, oldest first.
+            my_name (str): NOVA's username, without @.
+            dm_with (Optional[str]): The person she's in a DM with, or None in a server.
+            local (datetime): The current local time.
+
+        Returns:
+            list[str]: One line per person, most recent speakers first.
+        """
         if not config.people_enabled:
             return []
         people = people_in(reversed(history), my_name)  # Most recent speakers first.
         return self.people.describe(people, dm_with, local, config.people_in_prompt)
 
     def _make_tools(self, chat_tools: ChatTools, config: Config, allow_send: bool) -> list[Callable]:
-        """Build the tools the model can use in a channel."""
+        """Build the tools the model can use in a channel.
+
+        Args:
+            chat_tools (ChatTools): Her chat tools for this response.
+            config (Config): The current settings (which features are on).
+            allow_send (bool): Whether she may post a message.
+
+        Returns:
+            list[Callable]: The tool functions.
+        """
         channel = chat_tools.channel
         dm_with = dm_partner(channel)
         tools: list[Callable] = []
@@ -840,11 +1161,28 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
 
 
 def _gifs_available(config: Config) -> bool:
+    """Check whether NOVA can send GIFs.
+
+    Args:
+        config (Config): The current settings.
+
+    Returns:
+        bool: True if GIFs are on and a GIPHY_API_KEY is set.
+    """
     return config.gifs_enabled and bool(os.environ.get("GIPHY_API_KEY"))
 
 
 def _situation(message: discord.Message, asked_by: Optional[discord.Message], was_afk: bool) -> str:
-    """Return the last line of the prompt, saying what's going on in the chat."""
+    """Return the last line of the prompt, saying what's going on in the chat.
+
+    Args:
+        message (discord.Message): The newest message.
+        asked_by (Optional[discord.Message]): The newest message aimed at her, if any.
+        was_afk (bool): Whether she was "away from her phone" before seeing the messages.
+
+    Returns:
+        str: The situation line.
+    """
     if asked_by is not None:
         situation = f"(@{asked_by.author.name} is talking to you. Answer them with send_message.)"
     else:
@@ -862,7 +1200,15 @@ def _situation(message: discord.Message, asked_by: Optional[discord.Message], wa
 
 
 def _where(channel: ChatChannel, dm_with: Optional[str]) -> list[str]:
-    """Return the first lines of the prompt: which server and channel, or which DM."""
+    """Return the first lines of the prompt: which server and channel, or which DM.
+
+    Args:
+        channel (ChatChannel): Where she's talking.
+        dm_with (Optional[str]): The person she's in a DM with, or None in a server.
+
+    Returns:
+        list[str]: The lines.
+    """
     if dm_with is None:
         guild = getattr(channel, "guild", None)
         return [f"Server: {guild.name if guild else '?'}", f"Channel: #{channel}"]
@@ -874,7 +1220,16 @@ def _where(channel: ChatChannel, dm_with: Optional[str]) -> list[str]:
 
 
 def _new_image_paths(history: list[dict], my_username: str, limit: int) -> list[Path]:
-    """Return image files posted since NOVA's last message, oldest first (up to `limit`, newest kept)."""
+    """Return image files posted since NOVA's last message.
+
+    Args:
+        history (list[dict]): The chat log, oldest first.
+        my_username (str): NOVA's username with @.
+        limit (int): The most images to return (the newest are kept).
+
+    Returns:
+        list[Path]: Existing image files, oldest first.
+    """
     since_last_reply = history
     for index in range(len(history) - 1, -1, -1):
         if history[index]["username"] == my_username:

@@ -1,12 +1,15 @@
 """Things NOVA wants to ask people about later ("how did the test go?")."""
 
 import json
+import logging
 import re
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
 
 from classes.sleep import DAYS
+
+log = logging.getLogger(__name__)
 
 # When only a day is given, she asks around this time.
 DEFAULT_TIME = time(17, 0)
@@ -18,7 +21,11 @@ class FollowUps:
     """Saved follow-ups, each with who, what, when and where to ask."""
 
     def __init__(self, path: Path):
-        """Load saved follow-ups from `path` (a JSON file), if it exists."""
+        """Load saved follow-ups from a JSON file, if it exists.
+
+        Args:
+            path (Path): Where follow-ups are saved.
+        """
         self.path = Path(path)
         self.items: list[dict] = []
         try:
@@ -26,7 +33,7 @@ class FollowUps:
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError) as error:
-            print(f"Couldn't read {self.path.name}, starting with no follow-ups: {error}")
+            log.warning("Couldn't read %s, starting with no follow-ups: %s", self.path.name, error)
 
     def add(
         self,
@@ -38,7 +45,20 @@ class FollowUps:
         user_id: Optional[int],
         now: datetime,
     ) -> str:
-        """Save a follow-up. Returns a short result for NOVA."""
+        """Save a follow-up for NOVA to ask about later.
+
+        Args:
+            username (str): Who to ask (with or without @).
+            about (str): What to ask them about.
+            due (datetime): When to ask.
+            channel_id (Optional[int]): The channel to ask in, or None for a DM.
+            dm_with (Optional[str]): The person, if it was planned in a DM with them.
+            user_id (Optional[int]): Their Discord user ID, for opening a DM.
+            now (datetime): The current time.
+
+        Returns:
+            str: A short result for NOVA, e.g. whether it was saved.
+        """
         username = username.strip().lstrip("@")
         about = about.strip()
         if not username or not about:
@@ -61,7 +81,16 @@ class FollowUps:
         return f"Okay, you'll ask @{username} about it around {due:%A %H:%M}."
 
     def pop_due(self, now: datetime) -> Optional[dict]:
-        """Remove and return the oldest follow-up that's due, dropping ones far too late."""
+        """Remove and return the oldest follow-up that's due.
+
+        Follow-ups that are far too late (more than TOO_LATE) or broken are dropped.
+
+        Args:
+            now (datetime): The current time.
+
+        Returns:
+            Optional[dict]: The follow-up, or None if none is due.
+        """
         due_items = []
         for item in list(self.items):
             try:
@@ -83,6 +112,7 @@ class FollowUps:
         return item
 
     def _save(self) -> None:
+        """Write the follow-ups to their JSON file, creating its folder if needed."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.items, indent=4, ensure_ascii=False), encoding="utf-8")
 
@@ -90,8 +120,15 @@ class FollowUps:
 def parse_when(text: str, now: datetime) -> datetime:
     """Turn "tomorrow", "friday", "in 3 days", "2026-12-04 18:00" etc. into a time.
 
+    Args:
+        text (str): When, in words or as a date.
+        now (datetime): The current time.
+
+    Returns:
+        datetime: The time it means.
+
     Raises:
-        ValueError: with a hint, if it can't be understood or is in the past.
+        ValueError: With a hint, if it can't be understood or is in the past.
     """
     value, clock = _split_clock(text.strip().lower())
     result = _relative(value, clock, now)
@@ -105,7 +142,15 @@ def parse_when(text: str, now: datetime) -> datetime:
 
 
 def _split_clock(value: str) -> tuple[str, Optional[time]]:
-    """Separate a trailing "18:00" (or "at 18:00") from the rest."""
+    """Separate a trailing "18:00" (or "at 18:00") from the rest.
+
+    Args:
+        value (str): Lowercase text like "friday at 18:00".
+
+    Returns:
+        tuple[str, Optional[time]]: The rest of the text and the time, or the
+        text unchanged and None if there's no time.
+    """
     match = re.search(r"(\d{1,2}):(\d{2})$", value)
     if not match:
         return value, None
@@ -114,7 +159,16 @@ def _split_clock(value: str) -> tuple[str, Optional[time]]:
 
 
 def _relative(value: str, clock: Optional[time], now: datetime) -> Optional[datetime]:
-    """Read "in 3 days", "in an hour" etc., or return None."""
+    """Read "in 3 days", "in an hour" etc.
+
+    Args:
+        value (str): Lowercase text without a clock time.
+        clock (Optional[time]): A clock time given with it, used for days and weeks.
+        now (datetime): The current time.
+
+    Returns:
+        Optional[datetime]: The time it means, or None if it isn't relative.
+    """
     relative = re.fullmatch(r"in (\d+|an?|one) (minute|hour|day|week)s?", value)
     if not relative:
         return None
@@ -127,7 +181,16 @@ def _relative(value: str, clock: Optional[time], now: datetime) -> Optional[date
 
 
 def _named_day(value: str, clock: Optional[time], now: datetime) -> Optional[datetime]:
-    """Read "today", "tonight", "tomorrow", "friday", a bare "18:00", etc., or return None."""
+    """Read "today", "tonight", "tomorrow", "friday", a bare "18:00", etc.
+
+    Args:
+        value (str): Lowercase text without a clock time.
+        clock (Optional[time]): A clock time given with it.
+        now (datetime): The current time.
+
+    Returns:
+        Optional[datetime]: The time it means, or None if it isn't a named day.
+    """
     if value in ("today", "later", "later today"):
         if clock is not None:
             return datetime.combine(now.date(), clock)
@@ -150,7 +213,19 @@ def _named_day(value: str, clock: Optional[time], now: datetime) -> Optional[dat
 
 
 def _exact_date(value: str, clock: Optional[time]) -> datetime:
-    """Read "2026-12-04" or "2026-12-04T18:00"."""
+    """Read "2026-12-04" or "2026-12-04T18:00".
+
+    Args:
+        value (str): The date, with or without a time.
+        clock (Optional[time]): A clock time given separately; without one, a bare
+            date uses DEFAULT_TIME.
+
+    Returns:
+        datetime: The date and time.
+
+    Raises:
+        ValueError: If it isn't a date, with examples of what works.
+    """
     try:
         parsed = datetime.fromisoformat(value.replace(" ", "T") if "T" not in value else value)
     except ValueError:

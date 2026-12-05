@@ -1,15 +1,21 @@
 """NOVA-AI Discord bot entry point."""
 
 import asyncio
+import logging
 import os
 import re
+import socket
+import subprocess
+import sys
 
 import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+from classes.agent_helpers import ChatChannel
 from classes.ai_agent import NovaAgent
 from classes.config import ConfigFile
+from classes.log_setup import log_task_errors, set_log_level, setup_logging
 from classes.memory import MemoryManager
 from classes.message_history import LocalServerManager
 from constants import (
@@ -23,7 +29,12 @@ from constants import (
 
 load_dotenv(PROJECT_DIR / ".env")
 
+# Logging first, so problems while loading anything else are logged too.
+setup_logging()
+log = logging.getLogger("nova")
+
 config = ConfigFile(CONFIG_PATH)
+set_log_level(config.get().log_level)
 local_server_manager = LocalServerManager(SERVER_STORE_PATH)
 memory = MemoryManager(MEMORY_DB_PATH)
 
@@ -42,17 +53,32 @@ bot = commands.Bot(
 )
 
 
-@bot.command()
+@bot.command()  # type: ignore[arg-type]  # discord.py overload confuses mypy without strict optional
 async def read_messages(ctx: commands.Context, limit: int = 10) -> None:
-    """Print the last `limit` messages in this channel to the console."""
+    """Print the last messages in this channel to the console (the "!read_messages" command).
+
+    Args:
+        ctx (commands.Context): Where the command was used.
+        limit (int): How many messages to print.
+    """
     async for message in ctx.channel.history(limit=limit):
-        print(f"[{message.created_at}] {message.author}: {message.content}")
+        log.info("[%s] %s: %s", message.created_at, message.author, message.content)
 
     await ctx.send(f"Printed the last {limit} messages to the console.")
 
 
 async def save_images(message: discord.Message) -> list[dict]:
-    """Download a message's image attachments and return info about each one."""
+    """Download a message's image attachments.
+
+    Videos and other files are skipped, and images downloaded on an earlier
+    startup aren't downloaded again.
+
+    Args:
+        message (discord.Message): The message.
+
+    Returns:
+        list[dict]: Each image's "filename", "path" (relative to the project) and "url".
+    """
     images = []
     for attachment in message.attachments:
         if not (attachment.content_type or "").startswith("image/"):
@@ -63,7 +89,7 @@ async def save_images(message: discord.Message) -> list[dict]:
             try:
                 await attachment.save(path)
             except discord.HTTPException:
-                print(f"    (could not download {attachment.filename}, skipped)")
+                log.warning("Couldn't download %s, skipped it.", attachment.filename)
                 continue
 
         images.append(
@@ -77,7 +103,14 @@ async def save_images(message: discord.Message) -> list[dict]:
 
 
 async def message_to_dict(message: discord.Message) -> dict:
-    """Convert a Discord message into the server store's message format."""
+    """Convert a Discord message into the server store's message format.
+
+    Args:
+        message (discord.Message): The message.
+
+    Returns:
+        dict: The message's "id", "username", "time_sent" (UTC), "content" and "images".
+    """
     return {
         "id": message.id,
         "username": f"@{message.author.name}",
@@ -92,7 +125,15 @@ DM_SECTION = "Direct Messages"
 
 
 def store_location(channel) -> tuple[str, str]:
-    """Where a channel's messages live in the server store: (server, channel)."""
+    """Return where a channel's messages live in the server store.
+
+    Args:
+        channel (Any): A server text channel or a DM channel.
+
+    Returns:
+        tuple[str, str]: (server name, channel name); DMs go under "Direct Messages",
+        one "channel" per person.
+    """
     if isinstance(channel, discord.DMChannel):
         person = channel.recipient
         return DM_SECTION, f"@{person.name}" if person else f"dm-{channel.id}"
@@ -100,7 +141,12 @@ def store_location(channel) -> tuple[str, str]:
 
 
 def store_message(message: discord.Message, data: dict) -> None:
-    """Append a message to the server store, adding its server/channel if new."""
+    """Append a message to the server store, adding its server/channel if new.
+
+    Args:
+        message (discord.Message): The message.
+        data (dict): The message in the server store's format (see message_to_dict).
+    """
     server, channel = store_location(message.channel)
     store = local_server_manager.get_server_copy()
 
@@ -113,13 +159,25 @@ def store_message(message: discord.Message, data: dict) -> None:
 
 
 def get_channel_history(channel) -> list[dict]:
-    """Return the stored messages for a channel or DM, oldest first."""
+    """Return the stored messages for a channel or DM.
+
+    Args:
+        channel (Any): A server text channel or a DM channel.
+
+    Returns:
+        list[dict]: The messages, oldest first ([] if there are none).
+    """
     server, name = store_location(channel)
     return local_server_manager.get_server_copy().get(server, {}).get(name, [])
 
 
 async def set_status(asleep: bool, status: str | None = None) -> None:
-    """Show NOVA as idle and sleeping at night, otherwise online with her current status."""
+    """Show NOVA as idle and sleeping at night, otherwise online with her current status.
+
+    Args:
+        asleep (bool): Whether she's asleep.
+        status (str | None): Her status text, or None for no status.
+    """
     if asleep:
         await bot.change_presence(status=discord.Status.idle, activity=discord.CustomActivity(name="💤 sleeping"))
     else:
@@ -128,7 +186,12 @@ async def set_status(asleep: bool, status: str | None = None) -> None:
 
 
 def get_conversations() -> list[dict]:
-    """Every stored channel and DM, for NOVA's nightly dreams."""
+    """Return every stored channel and DM, for NOVA's nightly dreams.
+
+    Returns:
+        list[dict]: One dict per conversation, with "key", "label", "dm_with",
+        "channel_id", "my_name" and "messages".
+    """
     store = local_server_manager.get_server_copy()
     conversations = []
     for guild in bot.guilds:
@@ -167,10 +230,21 @@ def get_conversations() -> list[dict]:
     return conversations
 
 
-async def resolve_channel(channel_id: int | None, user_id: int | None):
-    """Find the channel to post a follow-up in, or open a DM with the user."""
+async def resolve_channel(channel_id: int | None, user_id: int | None) -> ChatChannel | None:
+    """Find the channel to post a follow-up in, or open a DM with the user.
+
+    Args:
+        channel_id (int | None): The channel the follow-up was planned in.
+        user_id (int | None): The person to DM, if there's no channel.
+
+    Returns:
+        ChatChannel | None: A text channel or DM, or None if it can't be found
+        or isn't a channel NOVA talks in.
+    """
     if channel_id:
-        return bot.get_channel(channel_id)
+        channel = bot.get_channel(channel_id)
+        # NOVA only talks in text channels and DMs (not voice channels, threads, etc.).
+        return channel if isinstance(channel, (discord.TextChannel, discord.DMChannel)) else None
     if user_id:
         user = bot.get_user(user_id) or await bot.fetch_user(user_id)
         return user.dm_channel or await user.create_dm()
@@ -188,9 +262,15 @@ agent = NovaAgent(
 
 
 def is_ping(message: discord.Message) -> bool:
-    """Whether a message @mentions NOVA (or her role) or replies to one of her messages.
+    """Check whether a message @mentions NOVA (or her role) or replies to one of her messages.
 
     Every DM counts as a ping.
+
+    Args:
+        message (discord.Message): The message.
+
+    Returns:
+        bool: True if it pings her.
     """
     if message.guild is None:
         return True
@@ -202,7 +282,14 @@ def is_ping(message: discord.Message) -> bool:
 
 
 def is_addressed(message: discord.Message) -> bool:
-    """Whether a message is aimed at NOVA: a ping, a reply to her, or her name."""
+    """Check whether a message is aimed at NOVA: a ping, a reply to her, or her name.
+
+    Args:
+        message (discord.Message): The message.
+
+    Returns:
+        bool: True if it's aimed at her.
+    """
     if is_ping(message):
         return True
     if message.guild is None:
@@ -216,13 +303,13 @@ def is_addressed(message: discord.Message) -> bool:
 @bot.event
 async def on_ready() -> None:
     """Load the recent chat history and start NOVA once the bot has logged in."""
-    print(f"Logged in as {bot.user} (ID: {bot.user.id if bot.user else '?'})")
-    print(f"Connected to {len(bot.guilds)} server(s):")
+    log.info("Logged in as %s (ID: %s)", bot.user, bot.user.id if bot.user else "?")
+    log.info("Connected to %d server(s):", len(bot.guilds))
 
     # Archive memories that have passed their time limit.
     expired = memory.purge_expired()
     if expired:
-        print(f"Archived {len(expired)} expired memories.")
+        log.info("Archived %d expired memories.", len(expired))
 
     store_ready.clear()
     # Server channels are re-read from Discord below, but DM history can't be,
@@ -235,12 +322,12 @@ async def on_ready() -> None:
     db: dict[str, dict] = {}
 
     for guild in bot.guilds:
-        print(f"- {guild.name} (ID: {guild.id})")
+        log.info("- %s (ID: %s)", guild.name, guild.id)
         # Add the server name to the dict
         db[guild.name] = {}
 
         for channel in guild.text_channels:
-            print(f"  - #{channel.name} (ID: {channel.id})")
+            log.debug("  - #%s (ID: %s)", channel.name, channel.id)
             # Add the channel name to the dict
             db[guild.name][channel.name] = []
 
@@ -251,7 +338,7 @@ async def on_ready() -> None:
                         agent.remember_user(message.author)
                     db[guild.name][channel.name].insert(0, await message_to_dict(message))
             except discord.Forbidden:
-                print(f"    (no permission to read #{channel.name}, skipped)")
+                log.info("    (no permission to read #%s, skipped)", channel.name)
 
     if old_dms:
         db[DM_SECTION] = old_dms
@@ -259,7 +346,7 @@ async def on_ready() -> None:
     # Save everything to the server store in one write
     local_server_manager.upload_server(db)
     store_ready.set()
-    print("Server store updated.")
+    log.info("Server store updated.")
 
     if not every_minute.is_running():
         every_minute.start()
@@ -272,20 +359,55 @@ async def every_minute() -> None:
         return
     channels = [channel for guild in bot.guilds for channel in guild.text_channels]
     try:
+        set_log_level(config.get().log_level)  # Pick up log_level changes in config.yaml.
         await agent.tick(channels)
     except Exception as error:  # Never let this stop the loop.
-        print(f"Error in NOVA's background check: {error!r}")
+        log.exception("Error in NOVA's background check: %r", error)
+
+
+@bot.event
+async def on_error(event: str, *args, **kwargs) -> None:
+    """Log any error in a Discord event handler (like on_message), with its traceback.
+
+    Args:
+        event (str): The event's name, e.g. "on_message".
+        *args (Any): The event's arguments (ignored).
+        **kwargs (Any): The event's keyword arguments (ignored).
+    """
+    log.exception("Error in Discord event %s", event)
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    """Log errors from "!" commands instead of letting them disappear.
+
+    Args:
+        ctx (commands.Context): Where the command was used.
+        error (commands.CommandError): What went wrong.
+    """
+    if isinstance(error, commands.CommandNotFound):
+        log.debug("Unknown command: %s", ctx.message.content)
+        return
+    log.error("Command %r failed: %r", ctx.message.content, error, exc_info=error)
 
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
-    """Store each new message and let NOVA decide whether to respond."""
+    """Store each new message and let NOVA decide whether to respond.
+
+    Messages from bots (including NOVA herself) are stored but never answered,
+    and "!" commands go to the command system instead of the AI.
+
+    Args:
+        message (discord.Message): The new message.
+    """
     # Save every message (servers and DMs), including NOVA's own replies.
     await store_ready.wait()
     store_message(message, await message_to_dict(message))
+    log.debug("Message from @%s in #%s: %.200s", message.author.name, message.channel, message.content)
 
-    # Never let the AI respond to bots (including itself) to avoid reply loops.
-    if message.author.bot:
+    # Never let the AI respond to bots, and above all never to herself.
+    if message.author.bot or (bot.user is not None and message.author.id == bot.user.id):
         return
 
     # "!" commands are handled by the command system, not the AI.
@@ -298,15 +420,71 @@ async def on_message(message: discord.Message) -> None:
     agent.notify(message, pinged=is_ping(message), addressed=is_addressed(message))
 
 
+# Only one copy of NOVA may run on this computer. Two copies both answer every
+# message, so it looks like she's replying to herself.
+SINGLE_INSTANCE_PORT = 47863
+
+
+def claim_single_instance() -> socket.socket:
+    """Hold a local port for as long as the bot runs, so only one copy can run.
+
+    Returns:
+        socket.socket: The socket holding the port; keep it open while the bot runs.
+
+    Raises:
+        SystemExit: If another copy of the bot is already running on this computer.
+    """
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+    except OSError:
+        log.critical(
+            "NOVA is already running on this computer (another bot.py is open). "
+            "Close that one first; two copies make her answer everything twice."
+        )
+        sys.exit(1)
+    return lock
+
+
+def open_dashboard() -> subprocess.Popen | None:
+    """Start dashboard.py in its own window, if open_dashboard is on in config.yaml.
+
+    Returns:
+        subprocess.Popen | None: The dashboard process, or None if it's turned
+        off or couldn't start.
+    """
+    if not config.get().open_dashboard:
+        return None
+    try:
+        return subprocess.Popen([sys.executable, str(PROJECT_DIR / "dashboard.py")], cwd=PROJECT_DIR)
+    except OSError as error:
+        log.warning("Couldn't open the dashboard: %r", error)
+        return None
+
+
 async def main() -> None:
     """Start the bot with the token from .env."""
     token = os.getenv("DISCORD_TOKEN")
-    assert token is not None, "DISCORD_TOKEN is not set in .env"
+    if not token:
+        log.critical("DISCORD_TOKEN is not set in .env, so NOVA can't log in.")
+        return
+    asyncio.get_running_loop().set_exception_handler(log_task_errors)
 
-    # Connect to LM Studio first, then run the bot; both shut down cleanly.
-    async with agent, bot:
-        await bot.start(token)
+    log.info("Starting NOVA...")
+    dashboard = open_dashboard()
+    try:
+        # Connect to LM Studio first, then run the bot; both shut down cleanly.
+        async with agent, bot:
+            await bot.start(token)
+    finally:
+        if dashboard is not None and dashboard.poll() is None:
+            dashboard.terminate()  # The dashboard closes when the bot stops.
+        log.info("NOVA stopped.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    _instance_lock = claim_single_instance()
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Stopped with Ctrl+C.")

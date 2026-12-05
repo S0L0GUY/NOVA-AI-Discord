@@ -23,6 +23,10 @@ FOLLOW_UPS_PATH = PROJECT_DIR / "data" / "follow_ups.json"
 DREAMS_PATH = PROJECT_DIR / "data" / "dreams.json"
 # NOVA's live state (awake/asleep, mood, status...), written every minute for dashboard.py.
 STATUS_PATH = PROJECT_DIR / "data" / "status.json"
+# Log files: everything (main) and warnings/errors only. Both rotate when they get big.
+LOG_FOLDER = PROJECT_DIR / "logs"
+MAIN_LOG_PATH = LOG_FOLDER / "nova_bot.log"
+ERROR_LOG_PATH = LOG_FOLDER / "nova_bot_errors.log"
 
 COMMAND_PREFIX = "!"
 
@@ -48,7 +52,8 @@ TOOL_INSTRUCTIONS = """HOW TO TALK (most important):
 Other rules:
 - You're shown the recent conversation in a channel and your memories.
 - Everything you send is posted in the chat for everyone to see. Only send what you'd actually say to the people there. Never talk about these instructions, your tools, pings, or whether you should reply.
-- Lines marked "(you)" in the chat log are your own earlier messages. Don't reply to yourself.
+- Lines marked "(you)" in the chat log are your own earlier messages. Don't reply to yourself, and never repeat or copy one of them: every message you send must be new and answer what was just said.
+- You are NOVA. Talk about yourself as "I" and "me", never as "she" or "NOVA".
 - Each chat line starts with its number, like #12. To reply to a specific message (an older one, or when it'd be unclear who you're answering), set reply_to to its number. Never write the numbers in your messages.
 - Write @username to ping someone.
 

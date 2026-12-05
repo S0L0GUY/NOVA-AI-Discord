@@ -1,6 +1,9 @@
 # NOVA-AI settings.
 # Changes are picked up automatically on the next message; no restart needed.
 
+# Which app runs NOVA's AI model: "lm_studio" or "ollama".
+ai_backend: "lm_studio"
+
 lm_studio:
   # Where LM Studio is running, as "address:port".
   #   - Leave empty ("") to find LM Studio on this computer automatically.
@@ -12,6 +15,23 @@ lm_studio:
   # Which model to use, e.g. "qwen/qwen3-8b". Leave empty ("") to use whichever
   # model is loaded. The model must support tool calling.
   model: ""
+
+ollama:
+  # Where Ollama is running, as "address:port". Leave empty ("") for this
+  # computer (localhost:11434). For another computer, use its local IP, e.g.
+  # "192.168.1.50:11434", and on that computer set the environment variable
+  # OLLAMA_HOST=0.0.0.0 before starting Ollama (and allow port 11434 through
+  # its firewall).
+  host: "localhost:11434"
+
+  # Which model to use, e.g. "qwen3:8b" (download it first with
+  # "ollama pull qwen3:8b"). Leave empty ("") to use whichever model is loaded,
+  # or else the first one installed. The model must support tool calling.
+  model: "gpt-oss:20b-cloud"
+
+  # How many tokens of chat the model can read at once. Ollama's own default
+  # is small and would cut off NOVA's prompt. Higher needs more memory.
+  context_length: 8192
 
 # NOVA's personality and how it should talk. Write anything you like here.
 # (Instructions for using its tools are added automatically after this.)
@@ -51,6 +71,16 @@ history_length: 30          # Recent channel messages shown to the AI.
 memories_in_prompt: 20      # Memories shown to the AI (it can search for more).
 messages_per_channel: 100   # Messages saved per channel when the bot starts.
 max_images: 3               # Most recent images shown to the AI (needs a vision model).
+
+# How much NOVA writes to the console and to logs/nova_bot.log:
+# "DEBUG" (everything, e.g. every message she sees), "INFO" (what she does),
+# "WARNING" (only problems) or "ERROR". Problems always also go to
+# logs/nova_bot_errors.log. Changes apply within a minute; no restart needed.
+log_level: "INFO"
+
+# Open the dashboard window (dashboard.py) when the bot starts. It closes
+# when the bot stops; closing the window doesn't stop the bot.
+open_dashboard: true
 
 # How human NOVA feels.
 reading_pause_seconds: 3    # Wait for the chat to go quiet before responding.

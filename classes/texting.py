@@ -23,6 +23,15 @@ def split_into_texts(content: str, rng: random.Random, split_chance: float) -> l
 
     Separate lines become separate texts (unless it's code or a list). A
     single message is sometimes split at its sentences.
+
+    Args:
+        content (str): The message NOVA wants to send.
+        rng (random.Random): Random number generator, for the chance of splitting.
+        split_chance (float): Chance (0 to 1) of splitting a one-line message at
+            its sentences.
+
+    Returns:
+        list[str]: The texts to send, in order (just ``[content]`` if it isn't split).
     """
     content = content.strip()
     if "```" in content:
@@ -41,8 +50,16 @@ def split_into_texts(content: str, rng: random.Random, split_chance: float) -> l
 def add_typo(text: str, rng: random.Random) -> Optional[tuple[str, str]]:
     """Swap two letters in one word.
 
-    Returns (text with the typo, the correct word), or None if there's no
-    good word to misspell.
+    Skips links and code, and words that are too short or repetitive to
+    misspell convincingly.
+
+    Args:
+        text (str): The text to put a typo in.
+        rng (random.Random): Random number generator, for picking the word and letters.
+
+    Returns:
+        Optional[tuple[str, str]]: The text with the typo and the correctly spelled
+        word (for the "*word" correction), or None if there's no good word to misspell.
     """
     if "http" in text or "```" in text:
         return None
@@ -62,10 +79,23 @@ def add_typo(text: str, rng: random.Random) -> Optional[tuple[str, str]]:
 def mentions_to_pings(text: str, user_ids: dict[str, int]) -> str:
     """Turn "@name" into a real Discord mention for people NOVA has seen chatting.
 
-    user_ids maps lowercase usernames to Discord user IDs.
+    Args:
+        text (str): The message NOVA wants to send.
+        user_ids (dict[str, int]): Lowercase usernames mapped to Discord user IDs.
+
+    Returns:
+        str: The message with known "@name"s replaced by ``<@id>`` mentions.
     """
 
     def replace(match: re.Match) -> str:
+        """Swap one "@name" match for a mention, if the name is known.
+
+        Args:
+            match (re.Match): A match of "@name" in the text.
+
+        Returns:
+            str: ``<@id>`` for a known person, otherwise the original "@name".
+        """
         user_id = user_ids.get(match.group(1).lower())
         return f"<@{user_id}>" if user_id else match.group()
 
@@ -73,7 +103,22 @@ def mentions_to_pings(text: str, user_ids: dict[str, int]) -> str:
 
 
 async def search_gif(query: str, api_key: str, rating: str, rng: random.Random) -> Optional[str]:
-    """Find a GIF on GIPHY. Returns a link Discord shows as the GIF, or None."""
+    """Find a GIF on GIPHY.
+
+    Args:
+        query (str): What to search for, e.g. "happy dance".
+        api_key (str): The GIPHY API key.
+        rating (str): The highest content rating allowed, e.g. "pg-13".
+        rng (random.Random): Random number generator, for picking one of the top results.
+
+    Returns:
+        Optional[str]: A GIPHY link (Discord shows it as the GIF), or None if
+        nothing was found.
+
+    Raises:
+        RuntimeError: If GIPHY returns an error status.
+        aiohttp.ClientError: If GIPHY can't be reached.
+    """
     params = {"api_key": api_key, "q": query, "limit": "10", "rating": rating, "lang": "en"}
     timeout = aiohttp.ClientTimeout(total=10)
     async with aiohttp.ClientSession(timeout=timeout) as session:
