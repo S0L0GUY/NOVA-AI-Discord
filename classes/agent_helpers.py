@@ -1,12 +1,16 @@
 """Small helpers shared by NOVA's agent, tools and dreams."""
 
+import difflib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
 import discord
+
+log = logging.getLogger(__name__)
 
 # A channel NOVA can talk in: a server text channel or a DM.
 ChatChannel = Union[discord.TextChannel, discord.DMChannel]
@@ -33,15 +37,29 @@ _THINKING_OPENERS = (
     "i'll stay",
     "not responding",
 )
+# A line copied from the chat log format: "[2026-11-30T04:59:05] @name: ..." or "#3 [...".
+_LOG_LINE = re.compile(r"^\s*(#\d+\s*)?\[\d{4}-\d{2}-\d{2}[T ][\d:]+\]")
 
 
 def utc_now() -> datetime:
-    """Return the current UTC time without a timezone, matching the server store's times."""
+    """Return the current UTC time without a timezone.
+
+    Returns:
+        datetime: The time now in UTC, timezone-naive, matching the server store's times.
+    """
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def final_answer(text: str) -> str:
-    """Return the part of the model's output after its reasoning ("" if it never finished thinking)."""
+    """Return the part of the model's output after its reasoning.
+
+    Args:
+        text (str): Everything the model wrote, possibly including its thinking.
+
+    Returns:
+        str: The answer with surrounding quotes and spaces removed, or "" if the
+        model started thinking and never finished.
+    """
     parts = _REASONING_END.split(text)
     if len(parts) > 1:
         answer = parts[-1]
@@ -53,15 +71,89 @@ def final_answer(text: str) -> str:
 
 
 def looks_like_reply(answer: str) -> bool:
-    """Check whether plain text from the model looks like a chat message, not silence or thinking."""
+    """Check whether plain text from the model looks like a chat message.
+
+    Silence markers like "(quiet)", chat log lines the model made up, and the
+    model thinking out loud ("I'll ...", "the user ...") don't count.
+
+    Args:
+        answer (str): The model's plain-text output, after its reasoning.
+
+    Returns:
+        bool: True if the text could be posted as NOVA's reply.
+    """
     lowered = answer.lower()
-    if not answer or "(quiet)" in lowered or lowered.strip(".() ") in ("quiet", ""):
+    if not answer or "(quiet)" in lowered or "<quiet>" in lowered or lowered.strip(".()<>[] ") in ("quiet", ""):
         return False
+    if _LOG_LINE.match(answer):
+        return False  # The model wrote a chat log line (often pretending to be someone else).
     return not lowered.startswith(_THINKING_OPENERS)
 
 
+def _normalize(text: str) -> str:
+    """Simplify text for comparing messages.
+
+    Args:
+        text (str): The text to simplify.
+
+    Returns:
+        str: The text in lowercase, without apostrophes or punctuation, with
+        single spaces between words.
+    """
+    text = re.sub(r"['’]", "", text.lower())  # "she's" and "shes" match.
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+def is_repeat(text: str, earlier: Iterable[str]) -> bool:
+    """Check whether a text is (nearly) the same as one of NOVA's earlier messages.
+
+    Very short texts ("lol", "yeah") are never counted as repeats.
+
+    Args:
+        text (str): The text NOVA wants to send.
+        earlier (Iterable[str]): Her earlier messages.
+
+    Returns:
+        bool: True if the text is contained in, contains, or is at least 80%
+        similar to an earlier message.
+    """
+    new = _normalize(text)
+    if len(new) < 15:
+        return False
+    for old_text in earlier:
+        old = _normalize(old_text)
+        if len(old) < 15:
+            continue
+        if new in old or (len(old) >= 25 and old in new):
+            return True
+        if difflib.SequenceMatcher(None, new, old).ratio() >= 0.8:
+            return True
+    return False
+
+
+def mentions_self(text: str, my_name: str) -> bool:
+    """Check whether text @mentions NOVA herself, which means she'd be talking to herself.
+
+    Args:
+        text (str): The text to check.
+        my_name (str): NOVA's username, without the @.
+
+    Returns:
+        bool: True if the text contains "@" followed by her username.
+    """
+    return bool(my_name) and re.search(rf"@{re.escape(my_name)}(?![\w.])", text, re.IGNORECASE) is not None
+
+
 def dm_partner(channel: Any) -> Optional[str]:
-    """Return the other person's username in a DM, or None in a server channel."""
+    """Return the other person's username in a DM.
+
+    Args:
+        channel (Any): A server channel or a DM channel.
+
+    Returns:
+        Optional[str]: The other person's username ("someone" if Discord doesn't
+        say), or None in a server channel.
+    """
     if getattr(channel, "guild", None) is not None:
         return None
     recipient = getattr(channel, "recipient", None)
@@ -69,18 +161,42 @@ def dm_partner(channel: Any) -> Optional[str]:
 
 
 def my_name_in(channel: Any) -> str:
-    """Return NOVA's username, in a server channel or a DM."""
+    """Return NOVA's username, in a server channel or a DM.
+
+    Args:
+        channel (Any): A server channel or a DM channel.
+
+    Returns:
+        str: NOVA's username, without the @.
+    """
     guild = getattr(channel, "guild", None)
     return guild.me.name if guild is not None else channel.me.name
 
 
 def private_tag(username: str) -> str:
-    """Return the memory tag that marks a memory as private to one person."""
+    """Return the memory tag that marks a memory as private to one person.
+
+    Args:
+        username (str): The person the memory is private to.
+
+    Returns:
+        str: The tag, like "private:alice".
+    """
     return f"private:{username.lower()}"
 
 
 def can_see_memory(memory: dict, dm_with: Optional[str]) -> bool:
-    """Check visibility: private memories (saved in a DM) only show up in DMs with that person."""
+    """Check whether a memory may be shown in the current conversation.
+
+    Private memories (saved in a DM) only show up in DMs with that person.
+
+    Args:
+        memory (dict): A memory, with its "tags".
+        dm_with (Optional[str]): The person NOVA is in a DM with, or None in a server.
+
+    Returns:
+        bool: True if the memory may be shown.
+    """
     private = [t.lower() for t in memory.get("tags") or [] if t.lower().startswith("private:")]
     if not private:
         return True
@@ -94,7 +210,19 @@ def format_message(
     can_see: bool,
     number: Optional[int] = None,
 ) -> str:
-    """Turn a stored message into one line of chat log, numbered if `number` is given."""
+    """Turn a stored message into one line of the chat log.
+
+    Args:
+        message (dict): A message from the server store.
+        my_name (str): NOVA's username, so her own messages are marked "(you)".
+        image_numbers (dict[str, int]): Image paths attached to this prompt,
+            mapped to their numbers ([image 1], [image 2], ...).
+        can_see (bool): Whether the model can see images.
+        number (Optional[int]): The line's number (#1, #2, ...), or None for no number.
+
+    Returns:
+        str: The line, like "#3 [2026-11-29T20:30:00] @alice: hi [image 1]".
+    """
     author = message["username"]
     if author == f"@{my_name}":
         author += " (you)"
@@ -113,12 +241,26 @@ def format_message(
 
 
 def split_tags(tags: str) -> list[str]:
-    """Split a comma-separated tag list."""
+    """Split a comma-separated tag list.
+
+    Args:
+        tags (str): Tags like "games, minecraft".
+
+    Returns:
+        list[str]: The tags without spaces around them, leaving out empty ones.
+    """
     return [tag.strip() for tag in tags.split(",") if tag.strip()]
 
 
 def memory_line(memory: dict) -> str:
-    """Format a memory as one line of the prompt."""
+    """Format a memory as one line of the prompt.
+
+    Args:
+        memory (dict): A memory with its "id", "type", "importance", "content" and "tags".
+
+    Returns:
+        str: The line, like "[id 4, long_term, importance 3] likes cats (tags: pets)".
+    """
     line = f"[id {memory['id']}, {memory['type']}, importance {memory['importance']}] {memory['content']}"
     if memory["tags"]:
         line += f" (tags: {', '.join(memory['tags'])})"
@@ -126,7 +268,15 @@ def memory_line(memory: dict) -> str:
 
 
 def people_in(messages: Iterable[dict], my_name: str) -> list[str]:
-    """Return the usernames (without @) of the people in these messages, first appearance first."""
+    """Return the people who wrote these messages.
+
+    Args:
+        messages (Iterable[dict]): Messages from the server store.
+        my_name (str): NOVA's username, so she isn't included.
+
+    Returns:
+        list[str]: Usernames (without @), in order of first appearance.
+    """
     people: list[str] = []
     for message in messages:
         name = message["username"].lstrip("@")
@@ -136,7 +286,17 @@ def people_in(messages: Iterable[dict], my_name: str) -> list[str]:
 
 
 def messages_after(messages: list[dict], mark: Any, default_since: str) -> list[dict]:
-    """Return the messages after a dream progress mark ({"time", "id"}), or after default_since."""
+    """Return the messages after a dream progress mark.
+
+    Args:
+        messages (list[dict]): Messages from the server store, oldest first.
+        mark (Any): Where NOVA's dreams got up to: a dict with "time" and "id",
+            an older plain time string, or None.
+        default_since (str): The time to use if there's no mark.
+
+    Returns:
+        list[dict]: The messages sent after the mark, oldest first.
+    """
     if not isinstance(mark, dict):
         mark = {"time": mark or default_since, "id": None}
     since, last_id = mark.get("time") or default_since, mark.get("id")
@@ -151,19 +311,32 @@ def messages_after(messages: list[dict], mark: Any, default_since: str) -> list[
 
 
 def load_json(path: Path, default: Any) -> Any:
-    """Read a JSON file, or return `default` if it's missing or broken."""
+    """Read a JSON file.
+
+    Args:
+        path (Path): The file to read.
+        default (Any): What to return if the file is missing or broken.
+
+    Returns:
+        Any: The file's contents, or `default`.
+    """
     try:
         with open(path, encoding="utf-8") as file:
             return json.load(file)
     except FileNotFoundError:
         return default
     except (OSError, ValueError) as error:
-        print(f"Couldn't read {path}: {error}")
+        log.warning("Couldn't read %s: %s", path, error)
         return default
 
 
 def save_json(path: Path, data: Any) -> None:
-    """Write a JSON file, creating its folder if needed."""
+    """Write a JSON file, creating its folder if needed.
+
+    Args:
+        path (Path): The file to write.
+        data (Any): What to save; must be JSON-serialisable.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as file:
         json.dump(data, file, indent=4, ensure_ascii=False)

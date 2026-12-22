@@ -3,3 +3,5 @@ discord.py
 python-dotenv
 pyyaml
 customtkinter
+google-genai
+aiohttp

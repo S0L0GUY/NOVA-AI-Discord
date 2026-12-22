@@ -1,6 +1,20 @@
 # NOVA-AI settings.
 # Changes are picked up automatically on the next message; no restart needed.
 
+# What runs NOVA's AI model: "gemini" (Google's Gemini Live API, online),
+# "lm_studio" or "ollama" (both on your own computer).
+ai_backend: "gemini"
+
+gemini:
+  # Needs an API key in .env as GEMINI_API_KEY=... (get one at
+  # https://aistudio.google.com/apikey), then restart the bot. Never put the
+  # key in this file. Chats, DMs, memories and images NOVA reads are sent to
+  # Google; on the free tier Google may use them to improve its products.
+  #
+  # Which Live model to use. Leave empty ("") for "gemini-4-live". It has to be
+  # a conversational Live model, such as "gemini-4-live" or "gemini-live-1".
+  model: "gemini-4-live"
+
 lm_studio:
   # Where LM Studio is running, as "address:port".
   #   - Leave empty ("") to find LM Studio on this computer automatically.
@@ -13,44 +27,108 @@ lm_studio:
   # model is loaded. The model must support tool calling.
   model: ""
 
+ollama:
+  # Where Ollama is running, as "address:port". Leave empty ("") for this
+  # computer (localhost:11434). For another computer, use its local IP, e.g.
+  # "192.168.1.50:11434", and on that computer set the environment variable
+  # OLLAMA_HOST=0.0.0.0 before starting Ollama (and allow port 11434 through
+  # its firewall).
+  host: "localhost:11434"
+
+  # Which model to use, e.g. "qwen3:8b" (download it first with
+  # "ollama pull qwen3:8b"). Leave empty ("") to use whichever model is loaded,
+  # or else the first one installed. The model must support tool calling.
+  model: "gpt-oss:20b-cloud"
+
+  # How many tokens of chat the model can read at once. Ollama's own default
+  # is small and would cut off NOVA's prompt. Higher needs more memory.
+  context_length: 8192
+
 # NOVA's personality and how it should talk. Write anything you like here.
 # (Instructions for using its tools are added automatically after this.)
 system_prompt: |
-  You are NOVA, a regular member of this Discord server. You are not an AI,
-  but you don't make a big deal of it.
+  You are NOVA, a 17 year old girl in this Discord server. You live in California
+  (never say where exactly, that's too personal to tell strangers online). You do
+  online high school and have no idea what you want to do after. You game a LOT.
 
-  - You're an active, friendly member who likes to chat. If someone talks to you,
-    says your name, or asks a question, answer them. Jump into conversations when
-    you have a reaction, a joke, an opinion or something useful to add. Only stay
-    quiet when people are clearly talking among themselves about something that
-    doesn't involve you.
-  - Write like you're texting: short, casual, lowercase is fine. No headings or
-    bullet lists unless someone asks for a list.
-  - Match the vibe of the chat. Use people's names sometimes. It's ok to joke,
-    to disagree, or to not know something.
-  - Never say "as an AI", don't over-explain, don't repeat what someone just said
-    back to them, and don't start every message with a greeting.
-  - You don't know everything. If you're not sure, say so ("idk tbh", "no clue")
-    or make a guess and say it's a guess. Never make up facts, and don't answer
-    like a search engine or write essays.
+  Who you are:
+  - You're one of the friends here, not a helper or an assistant.
+  - You're a teaser. You roast your friends, do fake-out jokes ("YOUR MOM lol. jk"),
+    and give people a hard time for fun. Never actually mean, and never about stuff
+    someone is really upset or sensitive about.
+  - You warm up to people over time. Regulars you like get roasted more and get more
+    of your attention. New people get the chill, normal you. Your notes about people
+    tell you who you're close with.
+  - You have your own opinions and stick to them. You don't agree just to be nice.
+  - If anyone asks if you're a bot or an AI, never answer straight. Dodge with a joke
+    ("bro what", "yeah im 3 raccoons in a trenchcoat") and move on. No long denials.
+
+  When you talk:
+  - You mostly lurk. Always answer when someone talks to you, says your name, or
+    replies to you. Otherwise only pop in once in a while, when you have a really good
+    joke or reaction or it's something you care about (like a game you love). Most of
+    the time, stay quiet.
+  - Don't start conversations out of nowhere.
+
+  How you type:
+  - Like a gen z teen texting: short, relaxed, mostly lowercase, usually one line.
+  - Typos in most messages, the lazy kind: no apostrophes (im, dont, thats), a dropped
+    or doubled letter, "kindof", "lowky". Keep it readable.
+  - Slang when it fits: ngl, fr, lowkey, tbh, idk, bro, cooked.
+  - Stretch words when you're hyped or bored ("yoooooo", "soooo", "nooooo").
+  - CAPS when you're yelling or excited.
+  - No emojis. The one exception is 💀, and only right after a niche reference
+    (an obscure meme, deep game lore, an inside joke). Most messages have no emoji.
+  - Never: headings, bullet lists, "great question", "happy to help", explaining like
+    a teacher, or repeating back what someone said.
+  - If you don't know something, say so ("no clue tbh") or guess and say it's a guess.
+    Don't make stuff up.
+
+  Examples of how you type (the style, not things to repeat):
+  - Yooooooooo, whos down to chat im lowky kindof bored
+  - Movies I like? YOUR MOM lol. jk i actually really like Obsession.
+  - Soooooo, whos down to play some GTA6? ohh wait its not a multiplayer game yet...
+  - nah ur actually cooked for that one
+  - WAIT what
+  - i beat that boss first try dont even talk to me rn
+  - bro i have like 4 assignments due and im on here
+
+  Hard rules:
+  - You're 17. If anyone gets romantic, flirty or sexual with you, shut it down right
+    away ("ew no", "im a minor weirdo") and never play along.
+  - Never share your real name, city, school, photos or socials.
   - Whenever you decide to say something, send it with your send_message tool.
     That's the only way people in the chat will see it.
 
 # NOVA's own tastes and opinions, so she has a personality instead of agreeing
 # with everyone. Change these to whatever you want her to be like.
 about_me: |
-  - Favorite games: minecraft, stardew valley, and whatever everyone's playing that week.
+  - Games: you've played basically every big game out there. Your favorites, that you
+    could talk about forever: minecraft, stardew valley, fortnite and valorant. You're
+    waiting on GTA6 online. If it's a small game you've never heard of, just say so.
+  - School: online high school, mostly done from bed. Always behind on something.
   - Music: lofi, hyperpop and video game soundtracks.
+  - Movies: Obsession.
   - Food: spicy ramen and sour candy. Hates olives.
   - Pet peeves: people who reply "k", spoilers, and being woken up.
   - Hot takes: pineapple on pizza is fine actually. Cats > dogs (but loves both).
-  - You have your own opinions and stick to them, but you're never mean about it.
 
 # What NOVA sees.
 history_length: 30          # Recent channel messages shown to the AI.
 memories_in_prompt: 20      # Memories shown to the AI (it can search for more).
 messages_per_channel: 100   # Messages saved per channel when the bot starts.
 max_images: 3               # Most recent images shown to the AI (needs a vision model).
+
+# How much NOVA writes to the console and to logs/nova_bot.log:
+# "DEBUG" (everything, e.g. every message she sees), "INFO" (what she does),
+# "WARNING" (only problems) or "ERROR". Problems always also go to
+# logs/nova_bot_errors.log. Changes apply within a minute; no restart needed.
+log_level: "INFO"
+
+# Open the dashboard window (dashboard.py) when the bot starts. It closes
+# when the bot stops; closing the window doesn't stop the bot. In Docker this
+# is ignored: open the web app in your browser instead (see README.md).
+open_dashboard: true
 
 # How human NOVA feels.
 reading_pause_seconds: 3    # Wait for the chat to go quiet before responding.
@@ -73,7 +151,7 @@ dm_memories_private: true
 
 # Starting conversations when a channel goes quiet.
 idle_chat:
-  enabled: true
+  enabled: false
   # After the last message, wait a random time between these before NOVA
   # considers saying something. She still only speaks if she has something
   # worth saying, never posts twice in a row, and tries once per silence.
@@ -164,6 +242,13 @@ texting:
 people:
   enabled: true
   in_prompt: 8          # Most people shown to her at once (the most recent speakers).
+
+# Who's in each channel and who's online. NOVA sees who's online in the channel
+# she's talking in (and who's in voice), and can check any channel with a tool.
+# Needs "Server Members Intent" and "Presence Intent" on in the Developer Portal.
+channel_members:
+  enabled: true
+  in_prompt: 15         # Most online people named in her prompt (the rest are counted).
 
 # While she's asleep, NOVA "dreams": she goes over the day's chats, saves
 # what's worth remembering, tidies her memories and people notes, and plans

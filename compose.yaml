@@ -1,0 +1,47 @@
+# NOVA on Docker. Start: docker compose up -d --build     Stop: docker compose down
+# Settings are in .env and config.yaml; see README.md.
+
+services:
+  bot:
+    build: .
+    image: nova-ai
+    env_file: .env
+    environment: &environment
+      # NOVA's bedtime and moods follow this clock. Servers are often set to UTC.
+      TZ: ${TZ:-America/Los_Angeles}
+    volumes: &files
+      # Everything NOVA remembers stays in these folders, outside the container.
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+      - ./json:/app/json
+      - ./logs:/app/logs
+      - ./images:/app/images
+    # Lets NOVA reach LM Studio or Ollama on the computer Docker runs on.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    logging: &logging
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+  web:
+    image: nova-ai
+    # The bot builds the image; this uses the same one.
+    pull_policy: never
+    depends_on: [bot]
+    command: ["python", "webapp.py"]
+    environment:
+      <<: *environment
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
+      DASHBOARD_BIND: ${DASHBOARD_BIND:-127.0.0.1}
+    volumes: *files
+    ports:
+      # Only this computer can open it, unless DASHBOARD_BIND in .env says otherwise.
+      - "${DASHBOARD_BIND:-127.0.0.1}:${PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+    restart: unless-stopped
+    logging: *logging

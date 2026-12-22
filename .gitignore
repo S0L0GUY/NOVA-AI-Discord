@@ -213,3 +213,4 @@ json/
 data/
 # Extra virtual environments (e.g. .venv-1)
 .venv*/
+json/server_store.json

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Callable, Optional
-
-import lmstudio as lms
 
 from classes.agent_helpers import (
     can_see_memory,
@@ -25,6 +24,8 @@ from constants import DREAM_INSTRUCTIONS, DREAMS_PATH, MAX_DREAM_ROUNDS
 
 if TYPE_CHECKING:
     from classes.ai_agent import NovaAgent
+
+log = logging.getLogger(__name__)
 
 # A conversation needs at least this many new messages from people to dream about.
 MIN_NEW_MESSAGES = 3
@@ -45,9 +46,10 @@ class Dreamer:
         """Set up dreaming.
 
         Args:
-            agent: NOVA, for her model, memories, people notes and sleep state.
-            get_conversations: Returns every stored conversation, as dicts with
-                "key", "label", "dm_with", "channel_id", "my_name" and "messages".
+            agent (NovaAgent): NOVA, for her model, memories, people notes and sleep state.
+            get_conversations (Optional[Callable[[], list[dict]]]): Returns every stored
+                conversation, as dicts with "key", "label", "dm_with", "channel_id",
+                "my_name" and "messages". None turns dreaming off.
         """
         self.agent = agent
         self.get_conversations = get_conversations
@@ -56,7 +58,11 @@ class Dreamer:
 
     @property
     def running(self) -> bool:
-        """Whether she's dreaming right now."""
+        """Check whether she's dreaming right now.
+
+        Returns:
+            bool: True while a dream is in progress.
+        """
         return self.task is not None and not self.task.done()
 
     def stop(self) -> None:
@@ -65,7 +71,14 @@ class Dreamer:
             self.task.cancel()
 
     def maybe_start(self, config: Config, now: datetime) -> None:
-        """Start tonight's dream once she's been asleep for a while."""
+        """Start tonight's dream once she's been asleep for a while.
+
+        Does nothing if she's awake, already dreaming, or has already dreamed tonight.
+
+        Args:
+            config (Config): The current settings (for dreams_after_minutes).
+            now (datetime): The current local time.
+        """
         sleep = self.agent.sleep
         if sleep.state != SleepState.ASLEEP or self.get_conversations is None or self.running:
             return
@@ -77,15 +90,25 @@ class Dreamer:
             self.task = asyncio.create_task(self.dream(window[0]))
 
     async def dream(self, night: datetime) -> None:
-        """Go over each conversation since the last dream and tidy up memories."""
+        """Go over each conversation since the last dream and tidy up memories.
+
+        Progress is saved after each conversation, so an interrupted dream carries
+        on where it stopped next time.
+
+        Args:
+            night (datetime): Bedtime of the night she's dreaming in.
+
+        Raises:
+            asyncio.CancelledError: If she's woken up mid-dream.
+        """
         assert self.get_conversations is not None
         progress = load_json(DREAMS_PATH, {})
         default_since = (utc_now() - timedelta(days=1)).isoformat(timespec="seconds")
-        print("NOVA is dreaming (going over today's chats)...")
+        log.info("NOVA is dreaming (going over today's chats)...")
         try:
             for convo in self.get_conversations():
                 if self.agent.sleep.state != SleepState.ASLEEP:
-                    print("NOVA woke up mid-dream; she'll finish later.")
+                    log.info("NOVA woke up mid-dream; she'll finish later.")
                     return
                 new = messages_after(convo["messages"], progress.get(convo["key"]), default_since)
                 if not await self._dream_if_worth_it(convo, new):
@@ -94,13 +117,21 @@ class Dreamer:
                     progress[convo["key"]] = {"time": new[-1]["time_sent"], "id": new[-1].get("id")}
                     save_json(DREAMS_PATH, progress)
             self.dreamed_night = night
-            print("NOVA finished dreaming.")
+            log.info("NOVA finished dreaming.")
         except asyncio.CancelledError:
-            print("NOVA's dream was interrupted; she'll finish later.")
+            log.info("NOVA's dream was interrupted; she'll finish later.")
             raise
 
     async def _dream_if_worth_it(self, convo: dict, new: list[dict]) -> bool:
-        """Dream about a conversation if enough happened. Returns False only if a dream failed."""
+        """Dream about a conversation if enough happened in it.
+
+        Args:
+            convo (dict): The conversation (see __init__).
+            new (list[dict]): Its messages since the last dream.
+
+        Returns:
+            bool: False only if a dream failed or she woke up, so it's tried again later.
+        """
         me = f"@{convo['my_name']}"
         if sum(1 for m in new if m["username"] != me) < MIN_NEW_MESSAGES:
             return True
@@ -111,25 +142,40 @@ class Dreamer:
             return await self._dream_about(convo, new[-config.dreams_max_messages :], config)
 
     async def _dream_about(self, convo: dict, messages: list[dict], config: Config) -> bool:
-        """Dream about one conversation. Returns True if it finished."""
+        """Dream about one conversation: let the model update memories, notes and follow-ups.
+
+        Args:
+            convo (dict): The conversation (see __init__).
+            messages (list[dict]): The messages to go over, oldest first.
+            config (Config): The current settings.
+
+        Returns:
+            bool: True if the dream finished, False if it failed.
+        """
         counts: dict[str, int] = {}
         try:
             model = await self.agent.get_model(config)
-            chat = lms.Chat(f"{self.agent.persona(config)}\n\n{DREAM_INSTRUCTIONS}")
+            chat = self.agent.new_chat(config, f"{self.agent.persona(config)}\n\n{DREAM_INSTRUCTIONS}")
             chat.add_user_message(self._prompt(convo, messages))
-            await asyncio.wait_for(
-                model.act(chat, self._tools(convo, counts, config), max_prediction_rounds=MAX_DREAM_ROUNDS),
-                timeout=config.dreams_timeout_seconds,
-            )
+            tools = self._tools(convo, counts, config)
+            await self.agent.run_model(model, chat, tools, MAX_DREAM_ROUNDS, config.dreams_timeout_seconds)
         except Exception as error:  # (Being woken up cancels this; that isn't caught here.)
-            print(f"Dream about {convo['label']} failed: {error!r}")
-            await self.agent.disconnect()
+            log.warning("Dream about %s failed: %r", convo["label"], error, exc_info=True)
             return False
         summary = ", ".join(f"{n} {what}" for what, n in counts.items()) or "nothing new"
-        print(f"  Dreamed about {convo['label']}{' (DM)' if convo.get('dm_with') else ''}: {summary}")
+        log.info("  Dreamed about %s%s: %s", convo["label"], " (DM)" if convo.get("dm_with") else "", summary)
         return True
 
     def _prompt(self, convo: dict, messages: list[dict]) -> str:
+        """Build the dream prompt: where, her memories, people notes and the chat.
+
+        Args:
+            convo (dict): The conversation (see __init__).
+            messages (list[dict]): The messages to go over, oldest first.
+
+        Returns:
+            str: The prompt for the model.
+        """
         dm_with = convo.get("dm_with")
         my_name = convo["my_name"]
         memories = [
@@ -161,7 +207,19 @@ class Dreamer:
         )
 
     def _tools(self, convo: dict, counts: dict[str, int], config: Config) -> list[Callable]:
-        """Memories (including delete), people notes and follow-ups, counted for the summary."""
+        """Return the tools she can use while dreaming.
+
+        Memories (including delete), people notes and follow-ups, each counted
+        for the summary printed afterwards.
+
+        Args:
+            convo (dict): The conversation (see __init__).
+            counts (dict[str, int]): Filled with how many times each kind of change was made.
+            config (Config): The current settings.
+
+        Returns:
+            list[Callable]: The tool functions.
+        """
         dm_with = convo.get("dm_with")
         agent = self.agent
         memory = MemoryTools(agent.memory, dm_with, config.dm_memories_private)

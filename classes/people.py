@@ -1,9 +1,12 @@
 """What NOVA knows about each person: nickname, notes, and when she last saw them."""
 
 import json
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
+
+log = logging.getLogger(__name__)
 
 # Most notes kept per person; the oldest are dropped first.
 MAX_NOTES = 12
@@ -18,7 +21,11 @@ class People:
     """
 
     def __init__(self, path: Path):
-        """Load what NOVA knows about people from `path` (a JSON file), if it exists."""
+        """Load what NOVA knows about people from a JSON file, if it exists.
+
+        Args:
+            path (Path): Where the people notes are saved.
+        """
         self.path = Path(path)
         self.profiles: dict[str, dict] = {}
         try:
@@ -27,16 +34,35 @@ class People:
         except FileNotFoundError:
             pass
         except (OSError, ValueError, AttributeError) as error:
-            print(f"Couldn't read {self.path.name}, starting with no people notes: {error}")
+            log.warning("Couldn't read %s, starting with no people notes: %s", self.path.name, error)
 
     # ----- Reading ---------------------------------------------------------
 
     def get(self, username: str) -> Optional[dict]:
-        """Return the profile for `username`, or None if she doesn't know them."""
+        """Return what NOVA knows about someone.
+
+        Args:
+            username (str): Their username (with or without @, any case).
+
+        Returns:
+            Optional[dict]: Their profile, or None if she doesn't know them.
+        """
         return self.profiles.get(_key(username))
 
     def describe(self, usernames: Iterable[str], dm_with: Optional[str], now: datetime, limit: int) -> list[str]:
-        """Prompt lines for the people NOVA knows something about, in the given order."""
+        """Build prompt lines for the people NOVA knows something about.
+
+        Private notes are only included in a DM with that person.
+
+        Args:
+            usernames (Iterable[str]): The people to describe, in order.
+            dm_with (Optional[str]): The person NOVA is in a DM with, or None in a server.
+            now (datetime): The current local time, for "you last talked ...".
+            limit (int): The most people to describe.
+
+        Returns:
+            list[str]: One line per person, like "@alice (goes by Al): likes cats".
+        """
         lines = []
         for username in usernames:
             profile = self.get(username)
@@ -63,7 +89,12 @@ class People:
     # ----- Writing ---------------------------------------------------------
 
     def seen(self, username: str, now: datetime) -> None:
-        """Note that someone sent a message (saved at most every few minutes)."""
+        """Note that someone sent a message. Saved to disk at most every few minutes.
+
+        Args:
+            username (str): Who sent it.
+            now (datetime): The current local time.
+        """
         profile = self._profile(username)
         last = _parse(profile.get("last_seen"))
         profile["last_seen"] = now.isoformat(timespec="seconds")
@@ -71,13 +102,30 @@ class People:
             self._save()
 
     def talked_with(self, usernames: Iterable[str], now: datetime) -> None:
-        """Note that NOVA just talked with these people."""
+        """Note that NOVA just talked with these people.
+
+        Args:
+            usernames (Iterable[str]): Who she talked with.
+            now (datetime): The current local time.
+        """
         for username in set(usernames):
             self._profile(username)["last_talked"] = now.isoformat(timespec="seconds")
         self._save()
 
     def add_note(self, username: str, note: str, nickname: str = "", private: bool = False) -> str:
-        """Add one note (and optionally a nickname). Returns a short result."""
+        """Add one note about someone (and optionally their nickname).
+
+        Duplicate notes are skipped, and only the newest MAX_NOTES are kept.
+
+        Args:
+            username (str): Who the note is about.
+            note (str): What to remember about them.
+            nickname (str): What they like to be called, or "" to leave it.
+            private (bool): Save it as a private note (only shown in DMs with them).
+
+        Returns:
+            str: A short result for NOVA.
+        """
         profile = self._profile(username)
         note = note.strip().rstrip(".")
         field = "private_notes" if private else "notes"
@@ -91,7 +139,17 @@ class People:
         return f"Noted about @{profile['username']}."
 
     def rewrite(self, username: str, notes: list[str], nickname: str = "", private: bool = False) -> str:
-        """Replace someone's notes with a tidied-up list."""
+        """Replace someone's notes with a tidied-up list.
+
+        Args:
+            username (str): Who the notes are about.
+            notes (list[str]): The new notes; duplicates are removed.
+            nickname (str): What they like to be called, or "" to leave it.
+            private (bool): Replace their private notes instead of their normal notes.
+
+        Returns:
+            str: A short result for NOVA.
+        """
         profile = self._profile(username)
         field = "private_notes" if private else "notes"
         cleaned: list[str] = []
@@ -106,21 +164,46 @@ class People:
         return f"Updated your notes on @{profile['username']}."
 
     def _profile(self, username: str) -> dict:
+        """Return someone's profile, creating an empty one if needed.
+
+        Args:
+            username (str): Their username (with or without @, any case).
+
+        Returns:
+            dict: Their profile (changes to it are saved by _save).
+        """
         key = _key(username)
         if key not in self.profiles:
             self.profiles[key] = {"username": username.lstrip("@"), "nickname": "", "notes": []}
         return self.profiles[key]
 
     def _save(self) -> None:
+        """Write the people notes to their JSON file, creating its folder if needed."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.profiles, indent=4, ensure_ascii=False), encoding="utf-8")
 
 
 def _key(username: str) -> str:
+    """Return the key a username is stored under.
+
+    Args:
+        username (str): A username, with or without @, any case.
+
+    Returns:
+        str: The username in lowercase, without @ or spaces around it.
+    """
     return username.strip().lstrip("@").lower()
 
 
 def _parse(value) -> Optional[datetime]:
+    """Read a saved time.
+
+    Args:
+        value (Optional[str]): A time in ISO format, or None.
+
+    Returns:
+        Optional[datetime]: The time, or None if it's missing or broken.
+    """
     try:
         return datetime.fromisoformat(value) if value else None
     except ValueError:
@@ -128,7 +211,14 @@ def _parse(value) -> Optional[datetime]:
 
 
 def _ago(delta: timedelta) -> str:
-    """A rough "how long ago" like "today" or "3 days ago"."""
+    """Describe roughly how long ago something was.
+
+    Args:
+        delta (timedelta): How long ago it was.
+
+    Returns:
+        str: Like "just now", "yesterday" or "3 days ago".
+    """
     hours = delta.total_seconds() / 3600
     if hours < 1:
         return "just now"

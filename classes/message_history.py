@@ -9,7 +9,12 @@ class LocalServerReader:
     """Reads servers, channels and messages from the server store."""
 
     def __init__(self, server_store_location):
-        """Initialise local variables."""
+        """Open the server store for reading.
+
+        Args:
+            server_store_location (str | os.PathLike | dict): Path to the server store
+                JSON file, or an in-memory store (used by the tests).
+        """
         self.LocalServerManager = LocalServerManager(server_store_location)
         self.local_server_store = self._update_local_server_copy()
 
@@ -140,8 +145,17 @@ class LocalServerManager:
     """Reads and changes the server store (a JSON file of servers, channels and messages)."""
 
     def __init__(self, server_store_location):
-        """Open the server store at `server_store_location`."""
+        """Open the server store for reading and writing.
+
+        Args:
+            server_store_location (str | os.PathLike | dict): Path to the server store
+                JSON file, or an in-memory store (used by the tests).
+        """
         self.server_store_location = server_store_location
+        # The first time the bot runs (e.g. on a new server) there's no store yet.
+        if isinstance(server_store_location, (str, os.PathLike)) and not os.path.exists(server_store_location):
+            os.makedirs(os.path.dirname(server_store_location) or ".", exist_ok=True)
+            self.delete_database()  # Writes an empty store.
         self.local_server_store = self._update_local_server_copy()
 
     def _update_local_server_copy(self) -> dict:
@@ -157,6 +171,10 @@ class LocalServerManager:
         return self.local_server_store
 
     def _update_real_server_store(self) -> None:
+        """Write the cached store back to its JSON file.
+
+        Does nothing when the store lives in memory instead of in a file.
+        """
         if isinstance(self.server_store_location, (str, os.PathLike)):
             with open(self.server_store_location, "w", encoding="utf-8") as store_file:
                 json.dump(self.local_server_store, store_file, indent=4)

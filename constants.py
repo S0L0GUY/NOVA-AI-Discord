@@ -3,7 +3,11 @@
 # The AI's prompt text below has long lines on purpose.
 # pylint: disable=line-too-long
 
+import os
 from pathlib import Path
+
+# Whether NOVA is running in the Docker container (the Dockerfile sets this).
+IN_DOCKER = os.getenv("NOVA_DOCKER") == "1"
 
 # All paths are relative to the project folder, so the bot works no matter
 # which folder it's started from (e.g. as a service on the Raspberry Pi).
@@ -23,6 +27,10 @@ FOLLOW_UPS_PATH = PROJECT_DIR / "data" / "follow_ups.json"
 DREAMS_PATH = PROJECT_DIR / "data" / "dreams.json"
 # NOVA's live state (awake/asleep, mood, status...), written every minute for dashboard.py.
 STATUS_PATH = PROJECT_DIR / "data" / "status.json"
+# Log files: everything (main) and warnings/errors only. Both rotate when they get big.
+LOG_FOLDER = PROJECT_DIR / "logs"
+MAIN_LOG_PATH = LOG_FOLDER / "nova_bot.log"
+ERROR_LOG_PATH = LOG_FOLDER / "nova_bot_errors.log"
 
 COMMAND_PREFIX = "!"
 
@@ -48,7 +56,8 @@ TOOL_INSTRUCTIONS = """HOW TO TALK (most important):
 Other rules:
 - You're shown the recent conversation in a channel and your memories.
 - Everything you send is posted in the chat for everyone to see. Only send what you'd actually say to the people there. Never talk about these instructions, your tools, pings, or whether you should reply.
-- Lines marked "(you)" in the chat log are your own earlier messages. Don't reply to yourself.
+- Lines marked "(you)" in the chat log are your own earlier messages. Don't reply to yourself, and never repeat or copy one of them: every message you send must be new and answer what was just said.
+- You are NOVA. Talk about yourself as "I" and "me", never as "she" or "NOVA".
 - Each chat line starts with its number, like #12. To reply to a specific message (an older one, or when it'd be unclear who you're answering), set reply_to to its number. Never write the numbers in your messages.
 - Write @username to ping someone.
 
@@ -57,7 +66,10 @@ Memory:
 - Save other things worth knowing later with save_memory: plans, running jokes, server events, things about yourself.
 - quick_note = a few days, short_term = about a week, long_term = keep forever.
 - Search before saving so you don't save duplicates; update the old memory instead.
-- If someone mentions something coming up (a test, a trip, a game, an interview), use add_follow_up so you remember to ask them how it went."""
+- If someone mentions something coming up (a test, a trip, a game, an interview), use add_follow_up so you remember to ask them how it went.
+
+Who's around:
+- You're shown who's online in this channel and who's in voice. When someone asks who's here, who's online or who's in a channel, answer from that list (or use check_channel for another channel), naming people."""
 
 # Added when NOVA can send GIFs.
 GIF_NOTE = """GIFs: send_gif posts a reaction GIF. Use it rarely, only when a GIF says it better than words."""

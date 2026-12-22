@@ -68,3 +68,13 @@ def test_json_round_trip_and_broken_files(tmp_path):
     assert load_json(tmp_path / "missing.json", []) == []
     path.write_text("{broken", encoding="utf-8")
     assert load_json(path, "default") == "default"
+
+
+def test_is_repeat():
+    from classes.agent_helpers import is_repeat
+
+    earlier = ["lol she's probably just checking her phone for updates 😂 but hey, 4 minutes is nothing! gotta keep up"]
+    assert is_repeat("lol she's probably just checking her phone for updates 😂 but hey, 4 minutes is nothing!", earlier)
+    assert is_repeat("LOL shes probably just checking her phone for updates", earlier)
+    assert not is_repeat("so what's up? you wanna talk about minecraft or stardew valley?", earlier)
+    assert not is_repeat("lol", ["lol"])
