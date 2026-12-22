@@ -3,7 +3,11 @@
 # The AI's prompt text below has long lines on purpose.
 # pylint: disable=line-too-long
 
+import os
 from pathlib import Path
+
+# Whether NOVA is running in the Docker container (the Dockerfile sets this).
+IN_DOCKER = os.getenv("NOVA_DOCKER") == "1"
 
 # All paths are relative to the project folder, so the bot works no matter
 # which folder it's started from (e.g. as a service on the Raspberry Pi).

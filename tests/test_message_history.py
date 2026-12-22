@@ -44,3 +44,9 @@ def test_manager_rejects_bad_servers(store):
     manager = LocalServerManager(str(store))
     with pytest.raises(RuntimeError):
         manager.add_server({"Bad": {"general": [{"username": 1}]}})
+
+
+def test_first_start_makes_an_empty_store(tmp_path):
+    path = tmp_path / "json" / "server_store.json"
+    assert LocalServerManager(path).get_server_copy() == {}
+    assert path.exists()

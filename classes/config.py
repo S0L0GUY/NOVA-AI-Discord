@@ -1,6 +1,7 @@
 """Loads config.yaml and reloads it automatically when the file changes."""
 
 import logging
+import re
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Optional
@@ -8,6 +9,7 @@ from typing import Any, Optional
 import yaml
 
 from classes.sleep import DAYS, parse_clock
+from constants import IN_DOCKER
 
 log = logging.getLogger(__name__)
 
@@ -184,9 +186,9 @@ def parse_config(data: dict) -> Config:
         "ai_backend": backend,
         # Empty strings mean "automatic".
         "gemini_model": str(gemini.get("model") or "").strip() or None,
-        "lm_studio_host": str(lm_studio.get("host") or "").strip() or None,
+        "lm_studio_host": _reachable_host(lm_studio.get("host"), 1234),
         "lm_studio_model": str(lm_studio.get("model") or "").strip() or None,
-        "ollama_host": str(ollama.get("host") or "").strip() or None,
+        "ollama_host": _reachable_host(ollama.get("host"), 11434),
         "ollama_model": str(ollama.get("model") or "").strip() or None,
     }
     if ollama.get("context_length") not in (None, ""):
@@ -204,6 +206,25 @@ def parse_config(data: dict) -> Config:
     if not str(values.get("system_prompt", defaults.system_prompt)).strip():
         raise ValueError("'system_prompt' in config.yaml is empty")
     return Config(**values)
+
+
+def _reachable_host(value: Any, port: int) -> Optional[str]:
+    """Read an AI app's address, so that it also works from inside Docker.
+
+    In a container, "localhost" is the container itself. The computer it runs on
+    is called host.docker.internal there.
+
+    Args:
+        value (Any): The "host" setting from config.yaml.
+        port (int): The app's usual port, for when the setting is empty.
+
+    Returns:
+        Optional[str]: The address, or None to find the app automatically.
+    """
+    host = str(value or "").strip()
+    if not IN_DOCKER:
+        return host or None
+    return re.sub(r"^(https?://)?(localhost|127\.0\.0\.1)(?=[:/]|$)", r"\1host.docker.internal", host or f"localhost:{port}")
 
 
 def _flatten_sections(data: dict) -> dict:

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>NOVA</title>
+    <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <aside class="sidebar">
+      <div class="me">
+        <span class="avatar indigo" aria-hidden="true">N</span>
+        <div>
+          <strong>NOVA</strong>
+          <p id="connection" class="gray" role="status">Connecting…</p>
+        </div>
+      </div>
+      <nav id="nav" aria-label="Pages"></nav>
+      <p id="updated"></p>
+    </aside>
+
+    <main>
+      <p id="problem" role="alert" hidden></p>
+      <header>
+        <div>
+          <h1 id="title">Overview</h1>
+          <p id="subtitle"></p>
+        </div>
+        <button id="new-memory" class="primary" type="button" hidden>New memory</button>
+      </header>
+      <div id="page"></div>
+      <noscript>NOVA's dashboard needs JavaScript.</noscript>
+    </main>
+
+    <dialog id="editor" aria-labelledby="editor-title">
+      <form method="dialog">
+        <h2 id="editor-title">New memory</h2>
+        <fieldset>
+          <legend>Kind</legend>
+          <div id="kinds" class="segments"></div>
+          <p id="keep" class="hint"></p>
+        </fieldset>
+        <fieldset>
+          <legend>Importance</legend>
+          <div id="stars" class="segments"></div>
+        </fieldset>
+        <label for="content">What NOVA remembers</label>
+        <textarea id="content" rows="5" required></textarea>
+        <label for="tags">Tags</label>
+        <input id="tags" type="text" autocomplete="off" placeholder="games, minecraft" aria-describedby="tags-hint">
+        <p id="tags-hint" class="hint">Separate tags with commas. A tag like private:alice keeps the memory to DMs with @alice.</p>
+        <p id="editor-error" class="error" role="alert"></p>
+        <div class="buttons">
+          <button type="button" data-close>Cancel</button>
+          <button id="save" class="primary" type="submit">Add memory</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="confirm" aria-labelledby="confirm-title">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-text"></p>
+      <p id="confirm-error" class="error" role="alert"></p>
+      <div class="buttons">
+        <button type="button" data-close>Cancel</button>
+        <button id="confirm-ok" type="button"></button>
+      </div>
+    </dialog>
+  </body>
+</html>

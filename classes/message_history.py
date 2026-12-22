@@ -152,6 +152,10 @@ class LocalServerManager:
                 JSON file, or an in-memory store (used by the tests).
         """
         self.server_store_location = server_store_location
+        # The first time the bot runs (e.g. on a new server) there's no store yet.
+        if isinstance(server_store_location, (str, os.PathLike)) and not os.path.exists(server_store_location):
+            os.makedirs(os.path.dirname(server_store_location) or ".", exist_ok=True)
+            self.delete_database()  # Writes an empty store.
         self.local_server_store = self._update_local_server_copy()
 
     def _update_local_server_copy(self) -> dict:

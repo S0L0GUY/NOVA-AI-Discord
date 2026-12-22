@@ -126,7 +126,8 @@ max_images: 3               # Most recent images shown to the AI (needs a vision
 log_level: "INFO"
 
 # Open the dashboard window (dashboard.py) when the bot starts. It closes
-# when the bot stops; closing the window doesn't stop the bot.
+# when the bot stops; closing the window doesn't stop the bot. In Docker this
+# is ignored: open the web app in your browser instead (see README.md).
 open_dashboard: true
 
 # How human NOVA feels.

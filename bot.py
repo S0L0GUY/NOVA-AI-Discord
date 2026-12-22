@@ -22,6 +22,7 @@ from constants import (
     COMMAND_PREFIX,
     CONFIG_PATH,
     IMAGE_FOLDER,
+    IN_DOCKER,
     MEMORY_DB_PATH,
     PROJECT_DIR,
     SERVER_STORE_PATH,
@@ -456,9 +457,10 @@ def open_dashboard() -> subprocess.Popen | None:
 
     Returns:
         subprocess.Popen | None: The dashboard process, or None if it's turned
-        off or couldn't start.
+        off, couldn't start, or NOVA is in Docker (which has no screen; the web
+        app, webapp.py, runs next to her there instead).
     """
-    if not config.get().open_dashboard:
+    if IN_DOCKER or not config.get().open_dashboard:
         return None
     try:
         return subprocess.Popen([sys.executable, str(PROJECT_DIR / "dashboard.py")], cwd=PROJECT_DIR)

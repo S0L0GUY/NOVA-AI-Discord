@@ -1,0 +1,11 @@
+# Leave everything out, then add only the code. This keeps .env, chats, memories
+# and logs out of the image.
+*
+!requirements.txt
+!docker-entrypoint.sh
+!bot.py
+!webapp.py
+!constants.py
+!classes/
+!web/
+**/__pycache__/

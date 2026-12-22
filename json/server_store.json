@@ -70,6 +70,40 @@
                 "time_sent": "2026-12-22T19:03:53",
                 "content": "",
                 "images": []
+            },
+            {
+                "id": 1585062802786095185,
+                "username": "@s0l0guy",
+                "time_sent": "2026-12-22T22:33:41",
+                "content": "nova?",
+                "images": []
+            },
+            {
+                "id": 1585062828400840795,
+                "username": "@NOVA-AI",
+                "time_sent": "2026-12-22T22:33:47",
+                "content": "im hereeee whatss up",
+                "images": []
+            },
+            {
+                "id": 1585064393618751608,
+                "username": "@s0l0guy",
+                "time_sent": "2026-12-22T22:40:00",
+                "content": "Can you see whats in this image?",
+                "images": [
+                    {
+                        "filename": "93d043862d8645b59d2a63618a014fdd.jpg",
+                        "path": "images/1585064393379684402_93d043862d8645b59d2a63618a014fdd.jpg",
+                        "url": "https://cdn.discordapp.com/attachments/1434603314535993457/1585064393379684402/93d043862d8645b59d2a63618a014fdd.jpg?ex=6b2c4dc0&is=6b2afc40&hm=4087834c9e28ad5a72c8479be446ec35df4ec875097fd001d4eb0c394faef65b&"
+                    }
+                ]
+            },
+            {
+                "id": 1585064430973092032,
+                "username": "@NOVA-AI",
+                "time_sent": "2026-12-22T22:40:09",
+                "content": "looks like some vr game lobby, hit the red box already lol",
+                "images": []
             }
         ]
     },
@@ -780,39 +814,6 @@
             }
         ],
         "\ud83e\uddd1\u200d\ud83d\udcbb-general": [
-            {
-                "id": 1576828609082040443,
-                "username": "@s0l0guy",
-                "time_sent": "2026-11-30T05:13:56",
-                "content": "",
-                "images": [
-                    {
-                        "filename": "image.png",
-                        "path": "images/1576828608775987310_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1434961592713351239/1576828608775987310/image.png?ex=6b2c0154&is=6b2aafd4&hm=302b0c97a0e8314c318be0288d5328cf4f8f0fec7aa8b71c7b58066f13ad90a7&"
-                    }
-                ]
-            },
-            {
-                "id": 1576828635124604950,
-                "username": "@NOVA-AI",
-                "time_sent": "2026-11-30T05:14:02",
-                "content": "oh yeah! zarcob is also here vibing late night like me \ud83d\ude04 she was awake at 3am too lol",
-                "images": []
-            },
-            {
-                "id": 1576831130127179916,
-                "username": "@s0l0guy",
-                "time_sent": "2026-11-30T05:23:57",
-                "content": "\ud83d\ude2d",
-                "images": [
-                    {
-                        "filename": "image.png",
-                        "path": "images/1576831129841959072_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1434961592713351239/1576831129841959072/image.png?ex=6b2c03ad&is=6b2ab22d&hm=85a94bf567039feaa8934f74a6204f7b8ecea86d44e540e13225c86e40db90b8&"
-                    }
-                ]
-            },
             {
                 "id": 1576831921843998843,
                 "username": "@s0l0guy",
@@ -1847,7 +1848,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1576688382791131256_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435330281719599324/1576688382791131256/image.png?ex=6b2b7ebb&is=6b2a2d3b&hm=6e7a0c63736a3c0f0a3a98b0c63d44a334a9e602d59b4914f073d0d7ad17a548&"
+                        "url": "https://cdn.discordapp.com/attachments/1435330281719599324/1576688382791131256/image.png?ex=6b2c277b&is=6b2ad5fb&hm=5b8381f7f9dc88f18f701bf901a5c992534fd8f6166e110f2dc6b50253de4f9e&"
                     }
                 ]
             },
@@ -1867,7 +1868,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1576689024918093885_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435330281719599324/1576689024918093885/image.png?ex=6b2b7f55&is=6b2a2dd5&hm=a4c3c960a34c3045a784e4f5dc50c2e933c997f6845a47810534f564e10233f0&"
+                        "url": "https://cdn.discordapp.com/attachments/1435330281719599324/1576689024918093885/image.png?ex=6b2c2815&is=6b2ad695&hm=a91955803c3abf82c8718ee02f60f80dd80e4fd4eb6adf6eba17e837003e9153&"
                     }
                 ]
             },
@@ -1992,7 +1993,7 @@
                     {
                         "filename": "DSC05245.JPEG",
                         "path": "images/1576696709919019191_DSC05245.JPEG",
-                        "url": "https://cdn.discordapp.com/attachments/1435330281719599324/1576696709919019191/DSC05245.JPEG?ex=6b2b867d&is=6b2a34fd&hm=f93dd815061137351ac55758a7c23e3d72bbe4f930e07d20b0f98249e3585a9d&"
+                        "url": "https://cdn.discordapp.com/attachments/1435330281719599324/1576696709919019191/DSC05245.JPEG?ex=6b2c2f3d&is=6b2addbd&hm=c378d762311147f1bba59dff88435460790e65f5802ae7d59ac44565df1fb167&"
                     }
                 ]
             },
@@ -2468,7 +2469,7 @@
                     {
                         "filename": "2cddfd3f9f6545c0a26f41eba3ed7bb9.jpg",
                         "path": "images/1436102425458245723_2cddfd3f9f6545c0a26f41eba3ed7bb9.jpg",
-                        "url": "https://cdn.discordapp.com/attachments/1436080345920307420/1436102425458245723/2cddfd3f9f6545c0a26f41eba3ed7bb9.jpg?ex=6b2b91db&is=6b2a405b&hm=07739fa00773e2d8b9d9ee1196e1276c8adddda3191f82fa8953bf4c33166bea&"
+                        "url": "https://cdn.discordapp.com/attachments/1436080345920307420/1436102425458245723/2cddfd3f9f6545c0a26f41eba3ed7bb9.jpg?ex=6b2c3a9b&is=6b2ae91b&hm=eac3fd9dd3003ffa3249441779e477119a885f8c2bfd7204b6e7ed1e802d4b85&"
                     }
                 ]
             },
@@ -2481,7 +2482,7 @@
                     {
                         "filename": "0998e5e58eed433c99f8f446383c530c.jpg",
                         "path": "images/1436103082768601222_0998e5e58eed433c99f8f446383c530c.jpg",
-                        "url": "https://cdn.discordapp.com/attachments/1436080345920307420/1436103082768601222/0998e5e58eed433c99f8f446383c530c.jpg?ex=6b2b9278&is=6b2a40f8&hm=46033cb26edad4a509e0f0c63a3ea2ba1a5f1c478f71d08942a1ba2af11c7d6d&"
+                        "url": "https://cdn.discordapp.com/attachments/1436080345920307420/1436103082768601222/0998e5e58eed433c99f8f446383c530c.jpg?ex=6b2c3b38&is=6b2ae9b8&hm=dd82273f42bb3f0b5055496f77245238527cf3b8cd58303fe282555282c7bd83&"
                     }
                 ]
             },
@@ -2604,7 +2605,7 @@
                     {
                         "filename": "preview.png",
                         "path": "images/1448412761519554714_preview.png",
-                        "url": "https://cdn.discordapp.com/attachments/1438602419855560857/1448412761519554714/preview.png?ex=6b2b87c0&is=6b2a3640&hm=3ad98ccc9d37f73837cdc3e629133278ab9c3af2ab8e3393668fed06a4b5b7a9&"
+                        "url": "https://cdn.discordapp.com/attachments/1438602419855560857/1448412761519554714/preview.png?ex=6b2c3080&is=6b2adf00&hm=f7da53763e63b7ef66392884ddf37c4b20553755bf06ed71f0eeb90fb9ee09fe&"
                     }
                 ]
             },
@@ -2702,7 +2703,7 @@
                     {
                         "filename": "preview.png",
                         "path": "images/1449845910929543379_preview.png",
-                        "url": "https://cdn.discordapp.com/attachments/1438602419855560857/1449845910929543379/preview.png?ex=6b2b787a&is=6b2a26fa&hm=257944c32668dad483b5c40b1918ed097dd68e40450413ee4cba55126c88421e&"
+                        "url": "https://cdn.discordapp.com/attachments/1438602419855560857/1449845910929543379/preview.png?ex=6b2c213a&is=6b2acfba&hm=fde803cc5a5b808b1f9b14d928bb7df258c474a365b4801901dc954dc5857488&"
                     }
                 ]
             },
@@ -3397,7 +3398,7 @@
                     {
                         "filename": "preview.png",
                         "path": "images/1454939010492534847_preview.png",
-                        "url": "https://cdn.discordapp.com/attachments/1438602419855560857/1454939010492534847/preview.png?ex=6b2b8acb&is=6b2a394b&hm=802675088de281610c064066c9e8972a37cbb637cbabd8416c722c92c81961f8&"
+                        "url": "https://cdn.discordapp.com/attachments/1438602419855560857/1454939010492534847/preview.png?ex=6b2c338b&is=6b2ae20b&hm=cbbf5793a20ffc3ae42ae8eea8ab0c5f48d5ba18076294c8f99eae3edfa56b47&"
                     }
                 ]
             },
@@ -4323,7 +4324,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1494802042802147419_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1494802042802147419/image.png?ex=6b2b8b23&is=6b2a39a3&hm=62c055c76a379d29bda020285ffb304b7341e06603ce3d0a0274a43ff7388d9a&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1494802042802147419/image.png?ex=6b2c33e3&is=6b2ae263&hm=b557641dca7ddac7c5e7629344a7e1b0ec264952a8a8751b29f70f805e798ddb&"
                     }
                 ]
             },
@@ -4595,7 +4596,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524505735541690550_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524505735541690550/image.png?ex=6b2b7fdb&is=6b2a2e5b&hm=e87c4a950584403a7c2c22f542bf59574be5d2813ff62f3db3b28b010917f020&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524505735541690550/image.png?ex=6b2c289b&is=6b2ad71b&hm=a4747ba60a33719842b3b696f70843a52374f8dc9890bc49af2aaed5344120d7&"
                     }
                 ]
             },
@@ -4629,12 +4630,12 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524507636224233602_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524507636224233602/image.png?ex=6b2b81a0&is=6b2a3020&hm=b457a7b9081cf74c3b18efd09ea5fd738786ae76064351f1e5296a6085c661b0&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524507636224233602/image.png?ex=6b2c2a60&is=6b2ad8e0&hm=c84815092b0d46e816bf51becafdb7ffe2486ae9b9cacd33e4d72979e03bbd5a&"
                     },
                     {
                         "filename": "image.png",
                         "path": "images/1524507636584677597_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524507636584677597/image.png?ex=6b2b81a0&is=6b2a3020&hm=1eba73c7d0fcba40eee90ff690c0bd3de469de8bbb35f2a9243e805584f25ca8&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524507636584677597/image.png?ex=6b2c2a60&is=6b2ad8e0&hm=67d949d07b6a1a0dba646ba8c25003b1f5c3833d63a182c1442c50ef6e049017&"
                     }
                 ]
             },
@@ -4654,7 +4655,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524508579913269389_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524508579913269389/image.png?ex=6b2b8281&is=6b2a3101&hm=6a696fe5f6363977f78a2eae2c68911ed2e94dbd956cc85efb781d3624c3ac91&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524508579913269389/image.png?ex=6b2c2b41&is=6b2ad9c1&hm=d613c14d4d9e81410e9774cfe7c8684d33026133d838163817e280b1c4d76cee&"
                     }
                 ]
             },
@@ -4674,7 +4675,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524509603373514883_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524509603373514883/image.png?ex=6b2b8375&is=6b2a31f5&hm=0b6bc23c676f13ea8aa6a02e44422f4771d5ddf4bb0516c1bed115c0e8b78452&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524509603373514883/image.png?ex=6b2c2c35&is=6b2adab5&hm=9863184cb5fc90084a55895a69e517cce990bd988c6983bfa3aac3790053685e&"
                     }
                 ]
             },
@@ -4771,7 +4772,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524513255698071612_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524513255698071612/image.png?ex=6b2b86dc&is=6b2a355c&hm=1e141b10e1ebecda4e5b7f9814b584f6636bf8a278a445f2f72c29081961e778&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524513255698071612/image.png?ex=6b2c2f9c&is=6b2ade1c&hm=3fe856513f79373aa0d61ebefc16a000f267696943319fb93ec7ef7b9609ac3a&"
                     }
                 ]
             },
@@ -4784,7 +4785,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524513586700095689_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524513586700095689/image.png?ex=6b2b872b&is=6b2a35ab&hm=247c3a93148c975fa4fa3fdd4db9c93590c8e036c0bcbb5c0a18b4bd1135ff53&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524513586700095689/image.png?ex=6b2c2feb&is=6b2ade6b&hm=03f54acb10d708876d1b1854071e709123677e0578fd11cace570de712828b95&"
                     }
                 ]
             },
@@ -4811,7 +4812,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524513865537425528_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524513865537425528/image.png?ex=6b2b876d&is=6b2a35ed&hm=e3282ad847d7f46232dadf097b63f43af8ab3a9bd73850a428faaf0ea6b12df1&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524513865537425528/image.png?ex=6b2c302d&is=6b2adead&hm=5f253312e47ec4985b028162496808f11b7f9a47e839d72406bc3d4497d52523&"
                     }
                 ]
             },
@@ -4873,12 +4874,12 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524516147691651132_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516147691651132/image.png?ex=6b2b898d&is=6b2a380d&hm=49aa15ef3f4acb8d7fe5ee41d5ae4165c6bf651d141edbca5b934e1bde90c0e0&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516147691651132/image.png?ex=6b2c324d&is=6b2ae0cd&hm=77a22f2c3183910f1aef6414622da8e19ffc27eef0e167de1e7737926855b430&"
                     },
                     {
                         "filename": "image.png",
                         "path": "images/1524516148119474346_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516148119474346/image.png?ex=6b2b898d&is=6b2a380d&hm=1f8c0c215e08a6cca70b2406c50060bfdb042a63ce4b538238a597c1ddc98d93&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516148119474346/image.png?ex=6b2c324d&is=6b2ae0cd&hm=d98f5dcb05309a17223e95a9ecee10e5eab79cde6248c59f81bfa8be98334671&"
                     }
                 ]
             },
@@ -4912,7 +4913,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524516442748358756_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516442748358756/image.png?ex=6b2b89d4&is=6b2a3854&hm=463c82251bdf2365cbd7cd638e9296f932e63c52478992bb408b8bc37741d164&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516442748358756/image.png?ex=6b2c3294&is=6b2ae114&hm=0fe48a138e4245f595f493acaea4b3a2363da9e3435207dac6eaa0456bc641e9&"
                     }
                 ]
             },
@@ -4925,7 +4926,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524516547706486876_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516547706486876/image.png?ex=6b2b89ed&is=6b2a386d&hm=e8ea811570b63930f30b6fcdd935e482a5eaf22a645052f23fc314e41fae621d&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524516547706486876/image.png?ex=6b2c32ad&is=6b2ae12d&hm=517e65921f4105696db4db3c039c5320fb846422c6f861db4b5b1126709487c1&"
                     }
                 ]
             },
@@ -4980,12 +4981,12 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524520853528776856_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524520853528776856/image.png?ex=6b2b8def&is=6b2a3c6f&hm=8fbfb1951a8aa77ea37c39e2d850ee69dc9a78c0cfb8de8202f2a05cd8508936&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524520853528776856/image.png?ex=6b2c36af&is=6b2ae52f&hm=54efb22d3f00e8efc5826c7c81521e33a303f2207064bba8ed36640fb46c2e1a&"
                     },
                     {
                         "filename": "image.png",
                         "path": "images/1524520853859991713_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524520853859991713/image.png?ex=6b2b8def&is=6b2a3c6f&hm=d0c9e701c3679a316cb2044dfea4eb52ee6bc8c78bf204ffc15865260d70704a&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524520853859991713/image.png?ex=6b2c36af&is=6b2ae52f&hm=435ce4665f27fc4efc893bb725c2635d4658a76a8a4db81e0cc7b2adf6af7905&"
                     }
                 ]
             },
@@ -5019,7 +5020,7 @@
                     {
                         "filename": "image.png",
                         "path": "images/1524524475079458928_image.png",
-                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524524475079458928/image.png?ex=6b2b914f&is=6b2a3fcf&hm=83499bee306566031d5016c0e0bf759b080c399237cf206ac3b19e52d0ab35da&"
+                        "url": "https://cdn.discordapp.com/attachments/1435309619751817402/1524524475079458928/image.png?ex=6b2c3a0f&is=6b2ae88f&hm=cec8cd1b1baf1116fe0e4edae386dc53b8744140317c4991d04bcd50712f726e&"
                     }
                 ]
             },
@@ -6140,30 +6141,5 @@
         "\ud83c\udfae-games": [],
         "\ud83c\udfb6-music": [],
         "\ud83d\ude0a-suggestions": []
-    },
-    "Direct Messages": {
-        "dm-1437142086402179154": [
-            {
-                "id": 1578640680618823782,
-                "username": "@s0l0guy",
-                "time_sent": "2026-12-05T05:14:27",
-                "content": "https://discord.gg/w5m8KetZt",
-                "images": []
-            },
-            {
-                "id": 1578640812559040533,
-                "username": "@NOVA-AI",
-                "time_sent": "2026-12-05T05:14:59",
-                "content": "Hey s0l0guy, hope everything's going well! Want to check in on the ping tests? \ud83d\ude04",
-                "images": []
-            },
-            {
-                "id": 1578641002493771951,
-                "username": "@s0l0guy",
-                "time_sent": "2026-12-05T05:15:44",
-                "content": "can you delete the ping tests from your memory please?",
-                "images": []
-            }
-        ]
     }
 }
