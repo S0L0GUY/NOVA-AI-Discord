@@ -96,7 +96,8 @@ class MemoryManager:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
-            conn.executescript("""
+            conn.executescript(
+                """
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     type TEXT NOT NULL CHECK(type IN ('short_term', 'long_term', 'quick_note')),
@@ -109,7 +110,8 @@ class MemoryManager:
                 CREATE INDEX IF NOT EXISTS idx_type ON memories(type);
                 CREATE INDEX IF NOT EXISTS idx_created ON memories(created_at);
                 CREATE INDEX IF NOT EXISTS idx_importance ON memories(importance);
-                """)
+                """
+            )
 
     # ----- Active memories -------------------------------------------------
 
@@ -461,7 +463,8 @@ class MemoryManager:
         Args:
             conn (sqlite3.Connection): A connection to the archive database.
         """
-        conn.execute("""
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS archived_memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 orig_id INTEGER,
@@ -473,4 +476,5 @@ class MemoryManager:
                 importance INTEGER,
                 deleted_at TEXT
             )
-            """)
+            """
+        )

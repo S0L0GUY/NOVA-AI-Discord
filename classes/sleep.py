@@ -78,9 +78,7 @@ def sleep_window(nights: Union[Schedule, NightLookup], now: datetime) -> Optiona
         Optional[tuple[datetime, datetime]]: (bedtime, wake-up time), or None if
         it isn't night time.
     """
-    lookup: NightLookup = (
-        nights if callable(nights) else (lambda day: nights.get(DAYS[day.weekday()]))
-    )
+    lookup: NightLookup = nights if callable(nights) else (lambda day: nights.get(DAYS[day.weekday()]))
     for days_back in (1, 0):
         day = (now - timedelta(days=days_back)).date()
         night = lookup(day)

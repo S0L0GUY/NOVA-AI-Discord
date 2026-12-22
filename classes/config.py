@@ -179,9 +179,7 @@ def parse_config(data: dict) -> Config:
     if backend in ("gemini_live", "google"):
         backend = "gemini"
     if backend not in ("gemini", "lm_studio", "ollama"):
-        raise ValueError(
-            f"'ai_backend' in config.yaml should be \"gemini\", \"lm_studio\" or \"ollama\", got {backend!r}"
-        )
+        raise ValueError(f'\'ai_backend\' in config.yaml should be "gemini", "lm_studio" or "ollama", got {backend!r}')
     values: dict[str, Any] = {
         "ai_backend": backend,
         # Empty strings mean "automatic".

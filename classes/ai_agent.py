@@ -1216,7 +1216,7 @@ def _situation(message: discord.Message, asked_by: Optional[discord.Message], wa
 # end of every prompt, where they pay the most attention.
 _VOICE_REMINDER = (
     "\n(If you send something, text like yourself: a 17 year old gamer girl. Short, "
-    "lowercase, slang, lazy typos. Never \"hope you're having a great day\", \"let me know\", "
+    'lowercase, slang, lazy typos. Never "hope you\'re having a great day", "let me know", '
     "or anything a customer service bot would say. Don't bring up servers, setups or pings unless someone asks.)"
 )
 

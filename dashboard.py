@@ -777,12 +777,23 @@ class Dialog(ctk.CTkToplevel):
         bar = ctk.CTkFrame(self, fg_color="transparent")
         bar.pack(fill="x", padx=24, pady=(4, 20))
         ctk.CTkButton(
-            bar, text=ok_text, command=on_ok, width=96, fg_color=ok_color, hover_color=blend(ok_color, "#000000", 0.8),
+            bar,
+            text=ok_text,
+            command=on_ok,
+            width=96,
+            fg_color=ok_color,
+            hover_color=blend(ok_color, "#000000", 0.8),
             font=font(13, "semibold"),
         ).pack(side="right")
         ctk.CTkButton(
-            bar, text="Cancel", command=self.destroy, width=96, fg_color=SEPARATOR, hover_color=GROUP,
-            text_color=TEXT, font=font(13),
+            bar,
+            text="Cancel",
+            command=self.destroy,
+            width=96,
+            fg_color=SEPARATOR,
+            hover_color=GROUP,
+            text_color=TEXT,
+            font=font(13),
         ).pack(side="right", padx=(0, 8))
 
 
@@ -805,9 +816,9 @@ class ConfirmDialog(Dialog):
         ctk.CTkLabel(self, text=title, text_color=TEXT, font=font(15, "semibold"), anchor="w").pack(
             fill="x", padx=24, pady=(22, 4)
         )
-        ctk.CTkLabel(
-            self, text=message, text_color=SECONDARY, font=font(13), justify="left", anchor="w", wraplength=380
-        ).pack(fill="x", padx=24, pady=(0, 16))
+        ctk.CTkLabel(self, text=message, text_color=SECONDARY, font=font(13), justify="left", anchor="w", wraplength=380).pack(
+            fill="x", padx=24, pady=(0, 16)
+        )
         self.buttons(ok_text, self._ok, ok_color)
         self.bind("<Return>", lambda _event: self._ok())
         self.center()
@@ -843,9 +854,15 @@ class MemoryEditor(Dialog):
 
         self._label("Kind")
         self.kind = ctk.CTkSegmentedButton(
-            self, values=list(self._types), command=self._show_keep, font=font(13),
-            selected_color=BLUE, selected_hover_color=blend(BLUE, "#000000", 0.8),
-            unselected_color=GROUP, unselected_hover_color=SEPARATOR, fg_color=GROUP,
+            self,
+            values=list(self._types),
+            command=self._show_keep,
+            font=font(13),
+            selected_color=BLUE,
+            selected_hover_color=blend(BLUE, "#000000", 0.8),
+            unselected_color=GROUP,
+            unselected_hover_color=SEPARATOR,
+            fg_color=GROUP,
         )
         self.kind.set(names.get(memory.get("type"), names[MemoryType.LONG_TERM.value]))
         self.kind.pack(fill="x", padx=24)
@@ -855,9 +872,14 @@ class MemoryEditor(Dialog):
 
         self._label("Importance")
         self.importance = ctk.CTkSegmentedButton(
-            self, values=[f"{n}★" for n in range(1, 6)], font=font(13),
-            selected_color=ORANGE, selected_hover_color=blend(ORANGE, "#000000", 0.8),
-            unselected_color=GROUP, unselected_hover_color=SEPARATOR, fg_color=GROUP,
+            self,
+            values=[f"{n}★" for n in range(1, 6)],
+            font=font(13),
+            selected_color=ORANGE,
+            selected_hover_color=blend(ORANGE, "#000000", 0.8),
+            unselected_color=GROUP,
+            unselected_hover_color=SEPARATOR,
+            fg_color=GROUP,
         )
         importance = min(max(int(memory.get("importance") or 1), 1), 5)
         self.importance.set(f"{importance}★")
@@ -865,23 +887,39 @@ class MemoryEditor(Dialog):
 
         self._label("What NOVA remembers")
         self.content = ctk.CTkTextbox(
-            self, width=440, height=130, wrap="word", fg_color=GROUP, border_color=SEPARATOR, border_width=1,
-            text_color=TEXT, font=font(13), corner_radius=8,
+            self,
+            width=440,
+            height=130,
+            wrap="word",
+            fg_color=GROUP,
+            border_color=SEPARATOR,
+            border_width=1,
+            text_color=TEXT,
+            font=font(13),
+            corner_radius=8,
         )
         self.content.insert("1.0", memory.get("content", ""))
         self.content.pack(fill="x", padx=24, pady=(0, 10))
 
         self._label("Tags")
         self.tags = ctk.CTkEntry(
-            self, placeholder_text="Comma-separated, like games, minecraft", fg_color=GROUP, border_color=SEPARATOR,
-            text_color=TEXT, font=font(13), height=32,
+            self,
+            placeholder_text="Comma-separated, like games, minecraft",
+            fg_color=GROUP,
+            border_color=SEPARATOR,
+            text_color=TEXT,
+            font=font(13),
+            height=32,
         )
         if memory.get("tags"):
             self.tags.insert(0, ", ".join(str(t) for t in memory["tags"]))
         self.tags.pack(fill="x", padx=24)
         ctk.CTkLabel(
-            self, text="A tag like private:alice keeps the memory to DMs with @alice.", text_color=TERTIARY,
-            font=font(12), anchor="w",
+            self,
+            text="A tag like private:alice keeps the memory to DMs with @alice.",
+            text_color=TERTIARY,
+            font=font(12),
+            anchor="w",
         ).pack(fill="x", padx=24, pady=(2, 6))
 
         self.error = ctk.CTkLabel(self, text="", text_color=RED, font=font(12), anchor="w")
@@ -957,8 +995,14 @@ class Dashboard(ctk.CTk):
             self.pages[key] = Page(content, title, empty_text)
         self._shown_page: Optional[str] = None
         ctk.CTkButton(
-            self.pages["memories"].header, text="＋  New Memory", command=self.new_memory, width=130, height=30,
-            fg_color=BLUE, hover_color=blend(BLUE, "#000000", 0.8), font=font(13, "semibold"),
+            self.pages["memories"].header,
+            text="＋  New Memory",
+            command=self.new_memory,
+            width=130,
+            height=30,
+            fg_color=BLUE,
+            hover_color=blend(BLUE, "#000000", 0.8),
+            font=font(13, "semibold"),
         ).place(relx=1.0, rely=0.5, anchor="e")
 
         self._store: dict = {}
@@ -1096,8 +1140,15 @@ class Dashboard(ctk.CTk):
             ctk.CTkLabel(top, text=f"Private to @{private[0][8:]}", text_color=TERTIARY, font=font(12)).pack(side="left")
         for text, color, action in (("Delete", RED, self.delete_memory), ("Edit", BLUE, self.edit_memory)):
             ctk.CTkButton(
-                top, text=text, width=52, height=22, corner_radius=6, fg_color="transparent",
-                hover_color=blend(color, GROUP, 0.2), text_color=color, font=font(12),
+                top,
+                text=text,
+                width=52,
+                height=22,
+                corner_radius=6,
+                fg_color="transparent",
+                hover_color=blend(color, GROUP, 0.2),
+                text_color=color,
+                font=font(12),
                 command=lambda memory_id=memory["id"], act=action: act(memory_id),
             ).pack(side="right", padx=(4, 0))
         when = ago(parse_time(memory.get("updated_at")))
@@ -1191,15 +1242,19 @@ class Dashboard(ctk.CTk):
             current = store.get_memory(memory_id)
             if current is None:
                 ConfirmDialog(
-                    self, "This memory is gone",
+                    self,
+                    "This memory is gone",
                     "NOVA archived or deleted it while you were editing. Save your version as a new memory?",
-                    "Save as New", lambda: self._add_memory(values),
+                    "Save as New",
+                    lambda: self._add_memory(values),
                 )
             elif current["updated_at"] != memory["updated_at"]:
                 ConfirmDialog(
-                    self, "NOVA changed this memory",
+                    self,
+                    "NOVA changed this memory",
                     f"While you were editing, it became:\n\n“{short(current['content'], 200)}”\n\nReplace it with yours?",
-                    "Replace", lambda: write(values),
+                    "Replace",
+                    lambda: write(values),
                 )
             else:
                 write(values)
@@ -1229,9 +1284,12 @@ class Dashboard(ctk.CTk):
             self._reload_memories()
 
         ConfirmDialog(
-            self, "Delete this memory?",
+            self,
+            "Delete this memory?",
             f"“{short(memory['content'], 200)}”\n\nNOVA will forget it. A copy is kept in memories_archive.db.",
-            "Delete", delete, RED,
+            "Delete",
+            delete,
+            RED,
         )
 
     def show_servers(self, store: dict, me: str) -> None:
