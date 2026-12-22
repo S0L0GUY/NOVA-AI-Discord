@@ -4,8 +4,9 @@ It opens by itself when bot.py starts (open_dashboard in config.yaml), or run
 it on its own:
     python dashboard.py
 
-It only reads NOVA's files (it never changes anything), and refreshes every
-few seconds. The live status comes from data/status.json, which the bot
+It only reads NOVA's files, except on the Memories page, where you can add,
+edit and delete her memories (saved through the same MemoryManager the bot
+uses). It refreshes every few seconds. The live status comes from data/status.json, which the bot
 updates every minute.
 """
 
@@ -19,6 +20,7 @@ from typing import Callable, Optional
 import customtkinter as ctk
 
 from classes.config import ConfigFile
+from classes.memory import DEFAULT_TTL_DAYS, MemoryManager, MemoryType
 from classes.sleep import DAYS, SleepPlan, night_times, tonight
 from constants import (
     CONFIG_PATH,
@@ -55,11 +57,11 @@ def read_json(path, default):
         return default
 
 
-def read_memories(limit: int = 40) -> tuple[list[dict], int, int]:
+def read_memories(limit: Optional[int] = None) -> tuple[list[dict], int, int]:
     """Read NOVA's newest memories and how many she has (read-only).
 
     Args:
-        limit (int): The most memories to return.
+        limit (Optional[int]): The most memories to return, or None for all.
 
     Returns:
         tuple[list[dict], int, int]: The newest memories (tags as lists), the
@@ -70,7 +72,7 @@ def read_memories(limit: int = 40) -> tuple[list[dict], int, int]:
         conn = sqlite3.connect(f"file:{MEMORY_DB_PATH.as_posix()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         with conn:
-            rows = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?", (limit or -1,)).fetchall()
             total = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         conn.close()
         for row in rows:
@@ -454,8 +456,10 @@ class Page(ctk.CTkFrame):
         self._wrapping: list[tuple[ctk.CTkLabel, int]] = []
         self._group: Optional[ctk.CTkFrame] = None
         self._rows = 0
+        self._rewrap_job: Optional[str] = None
+        self._wrapped_at = 0
 
-        header = ctk.CTkFrame(self, fg_color="transparent")
+        header = self.header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=40, pady=(30, 12))
         ctk.CTkLabel(header, text=title, text_color=TEXT, font=font(26, "bold"), anchor="w").pack(anchor="w")
         self.subtitle = ctk.CTkLabel(header, text="", text_color=SECONDARY, font=font(13), anchor="w")
@@ -466,7 +470,7 @@ class Page(ctk.CTkFrame):
             self, fg_color="transparent", scrollbar_button_color=WINDOW, scrollbar_button_hover_color=SEPARATOR
         )
         self.body.pack(fill="both", expand=True, padx=(28, 6), pady=(0, 18))
-        self.bind("<Configure>", self._rewrap)
+        self.bind("<Configure>", self._schedule_rewrap)
 
     def set_subtitle(self, text: str) -> None:
         """Show text under the page title.
@@ -492,6 +496,7 @@ class Page(ctk.CTkFrame):
         for child in self.body.winfo_children():
             child.destroy()
         self._wrapping.clear()
+        self._wrapped_at = 0
         self._group = None
         return True
 
@@ -568,12 +573,31 @@ class Page(ctk.CTkFrame):
         """
         return max(200, self.winfo_width() - 150 - indent)
 
+    def _schedule_rewrap(self, _event=None) -> None:
+        """Rewrap the labels once the window stops changing size.
+
+        Resizing sends a stream of events; rewrapping on every one of them
+        re-lays out the whole page each time, which makes the window stutter
+        and flicker. So wait until the size has settled for a moment.
+
+        Args:
+            _event (Optional[tk.Event]): The resize event (ignored).
+        """
+        if self._rewrap_job is not None:
+            self.after_cancel(self._rewrap_job)
+        self._rewrap_job = self.after(120, self._rewrap)
+
     def _rewrap(self, _event=None) -> None:
         """Update every wrapping label's width after the page is resized.
 
         Args:
             _event (Optional[tk.Event]): The resize event (ignored).
         """
+        self._rewrap_job = None
+        width = self.winfo_width()
+        if width == self._wrapped_at:
+            return  # Only moved, or the size didn't change: nothing to do.
+        self._wrapped_at = width
         for label, indent in self._wrapping:
             try:
                 label.configure(wraplength=self._wrap_width(indent))
@@ -604,15 +628,19 @@ class Tile(ctk.CTkFrame):
         self.extra.pack(fill="x", padx=18)
         self.sub = ctk.CTkLabel(self, text="", text_color=SECONDARY, font=font(12), anchor="w")
         self.sub.pack(fill="x", padx=18, pady=(2, 16))
+        self._shown: Optional[tuple[str, str, str]] = None
 
     def show(self, value: str, sub: str = "", color: str = TEXT) -> None:
-        """Show a value and a line under it.
+        """Show a value and a line under it (only redrawn if it changed).
 
         Args:
             value (str): The big value.
             sub (str): The line under it.
             color (str): The value's color.
         """
+        if (value, sub, color) == self._shown:
+            return
+        self._shown = (value, sub, color)
         self.value.configure(text=value, text_color=color)
         self.sub.configure(text=sub)
 
@@ -901,6 +929,223 @@ class Sidebar(ctk.CTkFrame):
         self.status.configure(text=f"● {text}", text_color=color)
 
 
+# ----- Editing memories -----------------------------------------------------------
+
+# The memory types in the order the editor shows them.
+MEMORY_TYPES = (MemoryType.QUICK_NOTE, MemoryType.SHORT_TERM, MemoryType.LONG_TERM)
+
+
+def keep_text(memory_type: str) -> str:
+    """Say how long the bot keeps a type of memory before archiving it.
+
+    Args:
+        memory_type (str): The memory type's value, like "short_term".
+
+    Returns:
+        str: Like "Archived 7 days after it was first saved." or "Kept until deleted."
+    """
+    days = DEFAULT_TTL_DAYS.get(memory_type, 0)
+    if days <= 0:
+        return "Kept until deleted."
+    return f"Archived {days} day{'' if days == 1 else 's'} after it was first saved."
+
+
+class Dialog(ctk.CTkToplevel):
+    """A small dark window in front of the dashboard that blocks it until closed."""
+
+    def __init__(self, master, title: str):
+        """Make an empty dialog.
+
+        Args:
+            master (tk.Misc): The dashboard window.
+            title (str): The dialog's title bar text.
+        """
+        super().__init__(master, fg_color=WINDOW)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        # customtkinter windows need a moment to appear before they can take focus.
+        self.after(150, self._take_focus)
+
+    def _take_focus(self) -> None:
+        """Bring the dialog to the front and keep clicks off the dashboard."""
+        try:
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def center(self) -> None:
+        """Put the dialog in the middle of the dashboard window."""
+        self.update_idletasks()
+        master = self.master
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    def buttons(self, ok_text: str, on_ok: Callable[[], None], ok_color: str = BLUE) -> None:
+        """Add Cancel and OK buttons at the bottom right.
+
+        Args:
+            ok_text (str): The OK button's text, like "Save".
+            on_ok (Callable[[], None]): Called when OK is clicked.
+            ok_color (str): The OK button's color.
+        """
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=24, pady=(4, 20))
+        ctk.CTkButton(
+            bar, text=ok_text, command=on_ok, width=96, fg_color=ok_color, hover_color=blend(ok_color, "#000000", 0.8),
+            font=font(13, "semibold"),
+        ).pack(side="right")
+        ctk.CTkButton(
+            bar, text="Cancel", command=self.destroy, width=96, fg_color=SEPARATOR, hover_color=GROUP,
+            text_color=TEXT, font=font(13),
+        ).pack(side="right", padx=(0, 8))
+
+
+class ConfirmDialog(Dialog):
+    """Ask a yes/no question, like a macOS alert."""
+
+    def __init__(self, master, title: str, message: str, ok_text: str, on_ok: Callable[[], None], ok_color: str = BLUE):
+        """Show the question.
+
+        Args:
+            master (tk.Misc): The dashboard window.
+            title (str): The bold first line.
+            message (str): The explanation under it.
+            ok_text (str): The OK button's text.
+            on_ok (Callable[[], None]): Called if OK is clicked (after the dialog closes).
+            ok_color (str): The OK button's color.
+        """
+        super().__init__(master, title)
+        self._on_ok = on_ok
+        ctk.CTkLabel(self, text=title, text_color=TEXT, font=font(15, "semibold"), anchor="w").pack(
+            fill="x", padx=24, pady=(22, 4)
+        )
+        ctk.CTkLabel(
+            self, text=message, text_color=SECONDARY, font=font(13), justify="left", anchor="w", wraplength=380
+        ).pack(fill="x", padx=24, pady=(0, 16))
+        self.buttons(ok_text, self._ok, ok_color)
+        self.bind("<Return>", lambda _event: self._ok())
+        self.center()
+
+    def _ok(self) -> None:
+        """Close the dialog, then do what was confirmed."""
+        self.destroy()
+        self._on_ok()
+
+
+class MemoryEditor(Dialog):
+    """Add a new memory, or edit one, like a sheet in a Mac app."""
+
+    def __init__(self, master, memory: Optional[dict], on_save: Callable[[dict], None]):
+        """Show the editor.
+
+        Args:
+            master (tk.Misc): The dashboard window.
+            memory (Optional[dict]): The memory to edit, or None for a new one.
+            on_save (Callable[[dict], None]): Called with {"content", "type",
+                "tags", "importance"} when Save is clicked and the fields are valid.
+                It returns nothing; the editor closes itself first.
+        """
+        super().__init__(master, "Edit Memory" if memory else "New Memory")
+        self._on_save = on_save
+        memory = memory or {}
+        names = {kind.value: MEMORY_LOOK[kind.value][0] for kind in MEMORY_TYPES}
+        self._types = {name: value for value, name in names.items()}
+
+        ctk.CTkLabel(
+            self, text="Edit Memory" if memory else "New Memory", text_color=TEXT, font=font(17, "semibold"), anchor="w"
+        ).pack(fill="x", padx=24, pady=(20, 12))
+
+        self._label("Kind")
+        self.kind = ctk.CTkSegmentedButton(
+            self, values=list(self._types), command=self._show_keep, font=font(13),
+            selected_color=BLUE, selected_hover_color=blend(BLUE, "#000000", 0.8),
+            unselected_color=GROUP, unselected_hover_color=SEPARATOR, fg_color=GROUP,
+        )
+        self.kind.set(names.get(memory.get("type"), names[MemoryType.LONG_TERM.value]))
+        self.kind.pack(fill="x", padx=24)
+        self.keep = ctk.CTkLabel(self, text="", text_color=TERTIARY, font=font(12), anchor="w")
+        self.keep.pack(fill="x", padx=24, pady=(2, 10))
+        self._show_keep()
+
+        self._label("Importance")
+        self.importance = ctk.CTkSegmentedButton(
+            self, values=[f"{n}★" for n in range(1, 6)], font=font(13),
+            selected_color=ORANGE, selected_hover_color=blend(ORANGE, "#000000", 0.8),
+            unselected_color=GROUP, unselected_hover_color=SEPARATOR, fg_color=GROUP,
+        )
+        importance = min(max(int(memory.get("importance") or 1), 1), 5)
+        self.importance.set(f"{importance}★")
+        self.importance.pack(fill="x", padx=24, pady=(0, 10))
+
+        self._label("What NOVA remembers")
+        self.content = ctk.CTkTextbox(
+            self, width=440, height=130, wrap="word", fg_color=GROUP, border_color=SEPARATOR, border_width=1,
+            text_color=TEXT, font=font(13), corner_radius=8,
+        )
+        self.content.insert("1.0", memory.get("content", ""))
+        self.content.pack(fill="x", padx=24, pady=(0, 10))
+
+        self._label("Tags")
+        self.tags = ctk.CTkEntry(
+            self, placeholder_text="Comma-separated, like games, minecraft", fg_color=GROUP, border_color=SEPARATOR,
+            text_color=TEXT, font=font(13), height=32,
+        )
+        if memory.get("tags"):
+            self.tags.insert(0, ", ".join(str(t) for t in memory["tags"]))
+        self.tags.pack(fill="x", padx=24)
+        ctk.CTkLabel(
+            self, text="A tag like private:alice keeps the memory to DMs with @alice.", text_color=TERTIARY,
+            font=font(12), anchor="w",
+        ).pack(fill="x", padx=24, pady=(2, 6))
+
+        self.error = ctk.CTkLabel(self, text="", text_color=RED, font=font(12), anchor="w")
+        self.error.pack(fill="x", padx=24)
+        self.buttons("Save" if memory else "Add", self._save)
+        self.bind("<Control-Return>", lambda _event: self._save())
+        self.after(200, self.content.focus_set)
+        self.center()
+
+    def _label(self, text: str) -> None:
+        """Add a field's label.
+
+        Args:
+            text (str): The label.
+        """
+        ctk.CTkLabel(self, text=text, text_color=SECONDARY, font=font(12, "semibold"), anchor="w").pack(
+            fill="x", padx=24, pady=(0, 4)
+        )
+
+    def _show_keep(self, _value=None) -> None:
+        """Say how long the chosen kind of memory is kept.
+
+        Args:
+            _value (Optional[str]): The chosen kind (ignored; read from the button).
+        """
+        self.keep.configure(text=keep_text(self._types.get(self.kind.get(), "")))
+
+    def _save(self) -> None:
+        """Check the fields, close, and hand them to on_save."""
+        content = self.content.get("1.0", "end").strip()
+        if not content:
+            self.error.configure(text="Write what NOVA should remember first.")
+            return
+        tags = [tag.strip() for tag in self.tags.get().split(",") if tag.strip()]
+        values = {
+            "content": content,
+            "type": MemoryType(self._types[self.kind.get()]),
+            "tags": list(dict.fromkeys(tags)),  # No duplicates, same order.
+            "importance": int(self.importance.get().rstrip("★")),
+        }
+        self.destroy()
+        self._on_save(values)
+
+
 # ----- The window ----------------------------------------------------------------
 
 
@@ -954,8 +1199,11 @@ class Dashboard(ctk.CTk):
         self.pages: dict[str, Page] = {"overview": self.overview}
         for key, title, _icon, _color, empty_text in PAGES[1:]:
             self.pages[key] = Page(content, title, empty_text)
-        for page in self.pages.values():
-            page.grid(row=0, column=0, sticky="nsew")
+        self._shown_page: Optional[str] = None
+        ctk.CTkButton(
+            self.pages["memories"].header, text="＋  New Memory", command=self.new_memory, width=130, height=30,
+            fg_color=BLUE, hover_color=blend(BLUE, "#000000", 0.8), font=font(13, "semibold"),
+        ).place(relx=1.0, rely=0.5, anchor="e")
 
         self._store: dict = {}
         self.select("overview")
@@ -968,7 +1216,17 @@ class Dashboard(ctk.CTk):
             key (str): The page's key.
         """
         self.sidebar.select(key)
-        self.pages[key].tkraise()
+        if key == self._shown_page:
+            return
+        # Only the page on screen is in the layout. If every page were stacked
+        # in the window at once, each resize would re-lay out and redraw all of
+        # them, hidden ones too, which is what made the window glitch.
+        if self._shown_page is not None:
+            self.pages[self._shown_page].grid_remove()
+        page = self.pages[key]
+        page.grid(row=0, column=0, sticky="nsew")
+        self._shown_page = key
+        page.after_idle(page._rewrap)
 
     # ----- Refreshing -----------------------------------------------------------
 
@@ -1080,14 +1338,145 @@ class Dashboard(ctk.CTk):
         private = [t for t in memory["tags"] if str(t).startswith("private:")]
         if private:
             ctk.CTkLabel(top, text=f"Private to @{private[0][8:]}", text_color=TERTIARY, font=font(12)).pack(side="left")
+        for text, color, action in (("Delete", RED, self.delete_memory), ("Edit", BLUE, self.edit_memory)):
+            ctk.CTkButton(
+                top, text=text, width=52, height=22, corner_radius=6, fg_color="transparent",
+                hover_color=blend(color, GROUP, 0.2), text_color=color, font=font(12),
+                command=lambda memory_id=memory["id"], act=action: act(memory_id),
+            ).pack(side="right", padx=(4, 0))
         when = ago(parse_time(memory.get("updated_at")))
-        ctk.CTkLabel(top, text=when, text_color=TERTIARY, font=font(12)).pack(side="right")
+        ctk.CTkLabel(top, text=when, text_color=TERTIARY, font=font(12)).pack(side="right", padx=(0, 6))
         page.wrapping_label(row, memory["content"], TEXT).pack(fill="x", pady=(6, 0))
         tags = [t for t in memory["tags"] if not str(t).startswith("private:")]
         if tags:
             ctk.CTkLabel(row, text="   ".join(f"#{t}" for t in tags), text_color=BLUE, font=font(12), anchor="w").pack(
                 fill="x", pady=(2, 0)
             )
+
+    # ----- Changing memories ------------------------------------------------------
+
+    def _memories(self) -> Optional[MemoryManager]:
+        """Open NOVA's memory database, the same way the bot does.
+
+        Returns:
+            Optional[MemoryManager]: The memory store, or None (with the error
+            shown on the page) if the database can't be opened.
+        """
+        try:
+            return MemoryManager(MEMORY_DB_PATH)
+        except (OSError, sqlite3.Error) as error:
+            self._memory_error(error)
+            return None
+
+    def _memory_error(self, error: Exception) -> None:
+        """Show that a memory couldn't be changed.
+
+        Args:
+            error (Exception): What went wrong.
+        """
+        self.pages["memories"].set_subtitle(f"Couldn't change the memory: {error}")
+
+    def _reload_memories(self) -> None:
+        """Show the Memories page again straight away, after a change."""
+        self.show_memories()
+
+    def new_memory(self) -> None:
+        """Open the editor for a new memory, and save it when done."""
+        MemoryEditor(self, None, self._add_memory)
+
+    def _add_memory(self, values: dict) -> None:
+        """Save a new memory from the editor.
+
+        Args:
+            values (dict): The editor's "content", "type", "tags" and "importance".
+        """
+        store = self._memories()
+        if store is None:
+            return
+        try:
+            store.store_memory(values["content"], values["type"], values["tags"], values["importance"])
+        except sqlite3.Error as error:
+            self._memory_error(error)
+            return
+        self._reload_memories()
+
+    def edit_memory(self, memory_id: int) -> None:
+        """Open the editor for a memory, and save the changes when done.
+
+        If the bot changed or deleted the memory while the editor was open, ask
+        before overwriting it.
+
+        Args:
+            memory_id (int): The memory's ID.
+        """
+        store = self._memories()
+        if store is None:
+            return
+        memory = store.get_memory(memory_id)
+        if memory is None:
+            self._reload_memories()
+            return
+
+        def write(values: dict) -> None:
+            try:
+                store.update_memory(
+                    memory_id,
+                    content=values["content"],
+                    tags=values["tags"],
+                    importance=values["importance"],
+                    memory_type=values["type"],
+                )
+            except sqlite3.Error as error:
+                self._memory_error(error)
+                return
+            self._reload_memories()
+
+        def save(values: dict) -> None:
+            current = store.get_memory(memory_id)
+            if current is None:
+                ConfirmDialog(
+                    self, "This memory is gone",
+                    "NOVA archived or deleted it while you were editing. Save your version as a new memory?",
+                    "Save as New", lambda: self._add_memory(values),
+                )
+            elif current["updated_at"] != memory["updated_at"]:
+                ConfirmDialog(
+                    self, "NOVA changed this memory",
+                    f"While you were editing, it became:\n\n“{short(current['content'], 200)}”\n\nReplace it with yours?",
+                    "Replace", lambda: write(values),
+                )
+            else:
+                write(values)
+
+        MemoryEditor(self, memory, save)
+
+    def delete_memory(self, memory_id: int) -> None:
+        """Ask, then delete a memory. Like when NOVA deletes one, it's archived first.
+
+        Args:
+            memory_id (int): The memory's ID.
+        """
+        store = self._memories()
+        if store is None:
+            return
+        memory = store.get_memory(memory_id)
+        if memory is None:
+            self._reload_memories()
+            return
+
+        def delete() -> None:
+            try:
+                store.delete_memory(memory_id)
+            except sqlite3.Error as error:
+                self._memory_error(error)
+                return
+            self._reload_memories()
+
+        ConfirmDialog(
+            self, "Delete this memory?",
+            f"“{short(memory['content'], 200)}”\n\nNOVA will forget it. A copy is kept in memories_archive.db.",
+            "Delete", delete, RED,
+        )
 
     def show_servers(self, store: dict, me: str) -> None:
         """List the servers and channels NOVA can see.

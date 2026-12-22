@@ -44,6 +44,11 @@ store_ready = asyncio.Event()
 
 intents = discord.Intents.default()
 intents.message_content = True  # Must also be enabled in the Developer Portal.
+# So NOVA knows who's in each channel and who's online. Both are privileged
+# intents: turn on "Server Members Intent" and "Presence Intent" in the
+# Developer Portal too, or the bot won't be able to log in.
+intents.members = True
+intents.presences = True
 
 bot = commands.Bot(
     command_prefix=COMMAND_PREFIX,
@@ -473,7 +478,7 @@ async def main() -> None:
     log.info("Starting NOVA...")
     dashboard = open_dashboard()
     try:
-        # Connect to LM Studio first, then run the bot; both shut down cleanly.
+        # Connect to the AI first, then run the bot; both shut down cleanly.
         async with agent, bot:
             await bot.start(token)
     finally:

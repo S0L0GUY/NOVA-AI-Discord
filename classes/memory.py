@@ -224,6 +224,7 @@ class MemoryManager:
         content: Optional[str] = None,
         tags: Optional[list[str]] = None,
         importance: Optional[int] = None,
+        memory_type: Optional[MemoryType] = None,
     ) -> bool:
         """Update a memory. Only the values given are changed.
 
@@ -232,6 +233,7 @@ class MemoryManager:
             content (Optional[str]): New content, or None to keep it.
             tags (Optional[list[str]]): New tags, or None to keep them.
             importance (Optional[int]): New importance, or None to keep it.
+            memory_type (Optional[MemoryType]): New type, or None to keep it.
 
         Returns:
             bool: True if the memory was found and changed.
@@ -240,6 +242,7 @@ class MemoryManager:
             "content": content,
             "tags": json.dumps(tags) if tags is not None else None,
             "importance": importance,
+            "type": memory_type.value if memory_type is not None else None,
         }
         changes = {k: v for k, v in changes.items() if v is not None}
         if not changes:

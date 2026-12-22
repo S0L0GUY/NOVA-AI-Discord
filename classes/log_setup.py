@@ -23,7 +23,7 @@ CONSOLE_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 # Libraries that are too chatty below WARNING.
-_NOISY = ("discord", "websockets", "httpx", "httpcore", "aiohttp", "asyncio", "PIL")
+_NOISY = ("discord", "websockets", "httpx", "httpcore", "aiohttp", "asyncio", "PIL", "google_genai")
 
 log = logging.getLogger(__name__)
 

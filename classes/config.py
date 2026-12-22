@@ -36,6 +36,7 @@ SECTIONS = {
     "dreams": "dreams_",
     "follow_ups": "follow_ups_",
     "gifs": "gifs_",
+    "channel_members": "channel_members_",
 }
 
 
@@ -43,7 +44,8 @@ SECTIONS = {
 class Config:  # pylint: disable=too-many-instance-attributes  # One field per setting in config.yaml.
     """Settings from config.yaml. Missing settings use these defaults."""
 
-    ai_backend: str = "lm_studio"  # "lm_studio" or "ollama"
+    ai_backend: str = "lm_studio"  # "gemini", "lm_studio" or "ollama"
+    gemini_model: Optional[str] = None
     lm_studio_host: Optional[str] = None
     lm_studio_model: Optional[str] = None
     ollama_host: Optional[str] = None
@@ -103,6 +105,8 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
     gifs_enabled: bool = True
     gifs_rating: str = "pg-13"
     gifs_max_per_hour: int = 3
+    channel_members_enabled: bool = True
+    channel_members_in_prompt: int = 15
 
     def sleep_times(self) -> dict:
         """Return the sleep schedule with real clock times.
@@ -117,9 +121,9 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
         """Return the name of the AI app NOVA uses, for messages.
 
         Returns:
-            str: "LM Studio" or "Ollama".
+            str: "Gemini Live", "LM Studio" or "Ollama".
         """
-        return "Ollama" if self.ai_backend == "ollama" else "LM Studio"
+        return {"gemini": "Gemini Live", "ollama": "Ollama"}.get(self.ai_backend, "LM Studio")
 
     @property
     def backend_target(self) -> tuple:
@@ -128,6 +132,8 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
         Returns:
             tuple: The backend and its connection settings, e.g. ("lm_studio", host).
         """
+        if self.ai_backend == "gemini":
+            return ("gemini",)
         if self.ai_backend == "ollama":
             return ("ollama", self.ollama_host, self.ollama_context_length)
         return ("lm_studio", self.lm_studio_host)
@@ -137,8 +143,10 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
         """Return the model chosen in config.yaml for the current backend.
 
         Returns:
-            Optional[str]: The model name, or None to use whichever model is loaded.
+            Optional[str]: The model name, or None to pick one automatically.
         """
+        if self.ai_backend == "gemini":
+            return self.gemini_model
         return self.ollama_model if self.ai_backend == "ollama" else self.lm_studio_model
 
 
@@ -159,17 +167,23 @@ def parse_config(data: dict) -> Config:
     if not isinstance(data, dict):
         raise ValueError("config.yaml should contain settings like 'key: value'")
 
+    gemini = data.get("gemini") or {}
     lm_studio = data.get("lm_studio") or {}
     ollama = data.get("ollama") or {}
     data = _flatten_sections(data)
     backend = str(data.get("ai_backend") or "lm_studio").strip().lower().replace(" ", "_").replace("-", "_")
     if backend in ("lmstudio", "lms"):
         backend = "lm_studio"
-    if backend not in ("lm_studio", "ollama"):
-        raise ValueError(f"'ai_backend' in config.yaml should be \"lm_studio\" or \"ollama\", got {backend!r}")
+    if backend in ("gemini_live", "google"):
+        backend = "gemini"
+    if backend not in ("gemini", "lm_studio", "ollama"):
+        raise ValueError(
+            f"'ai_backend' in config.yaml should be \"gemini\", \"lm_studio\" or \"ollama\", got {backend!r}"
+        )
     values: dict[str, Any] = {
         "ai_backend": backend,
         # Empty strings mean "automatic".
+        "gemini_model": str(gemini.get("model") or "").strip() or None,
         "lm_studio_host": str(lm_studio.get("host") or "").strip() or None,
         "lm_studio_model": str(lm_studio.get("model") or "").strip() or None,
         "ollama_host": str(ollama.get("host") or "").strip() or None,

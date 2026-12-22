@@ -131,9 +131,11 @@ class Mood:
             str: One line for the prompt.
         """
         mood, energy = self.current(now, hours_to_bedtime, sleepy)
+        # Energy as a word, not a number: small models copy numbers into their messages.
+        level = "very low" if energy < 25 else "low" if energy < 45 else "normal" if energy < 70 else "high"
         return (
-            f"Your mood: {mood}, energy {energy}/100 ({MOOD_HINTS[mood]}). Let it show a "
-            "little in how you write, but don't announce it."
+            f"Your mood (private, never say it or describe it): {mood}, {level} energy "
+            f"({MOOD_HINTS[mood]}). Only let it show in your tone."
         )
 
     def typing_speed(self, now: datetime, hours_to_bedtime: Optional[float], sleepy: bool) -> float:

@@ -1,7 +1,7 @@
 """The tools NOVA's model can call: talking, reacting, GIFs, memories, people and sleep.
 
 Each group of tools is a small class; its public methods are the tools themselves
-(LM Studio and Ollama read their names, type hints and docstrings).
+(Gemini, LM Studio and Ollama read their names, type hints and docstrings).
 """
 
 from __future__ import annotations
@@ -30,8 +30,9 @@ from classes.config import Config
 from classes.followups import FollowUps, parse_when
 from classes.memory import MemoryManager, MemoryType
 from classes.people import People
+from classes.presence import describe_channel, find_channel
 from classes.sleep import SleepState
-from classes.texting import add_typo, mentions_to_pings, search_gif, split_into_texts
+from classes.texting import add_typo, mentions_to_pings, search_gif, split_into_texts, text_like_a_teen
 from constants import DISCORD_MESSAGE_LIMIT
 
 if TYPE_CHECKING:
@@ -91,6 +92,12 @@ class ChatTools:
         content = re.sub(r"(?<!\w)#\d+\s*", "", content).strip()  # Stray log numbers.
         if not content:
             return "Not sent: the message was empty."
+        content = text_like_a_teen(content)
+        if not content:
+            return (
+                "Not sent: that sounded like a customer service bot, not you. Text it the way "
+                "you'd text a friend (short, lowercase, slang), or stay quiet."
+            )
         my_name = my_name_in(self.channel)
         me = getattr(getattr(self.channel, "guild", None), "me", None) or getattr(self.channel, "me", None)
         if mentions_self(content, my_name) or (me is not None and f"<@{me.id}>" in content):
@@ -522,6 +529,36 @@ class SleepTools:
             return f"Not changed: {error}"
         log.info("NOVA changed her sleep schedule: %s", result)
         return f"Changed. {result}"
+
+
+class ChannelTools:
+    """Seeing who's in a channel and who's online."""
+
+    def __init__(self, channel: ChatChannel):
+        """Set up the channel tools.
+
+        Args:
+            channel (ChatChannel): Where she's talking.
+        """
+        self.channel = channel
+
+    def check_channel(self, channel_name: str = "") -> str:
+        """See who's in a channel of this server and who's online. For a voice channel, see who's connected.
+
+        Args:
+            channel_name (str): The channel's name, like "general" or "Gaming VC". Leave empty for this channel.
+
+        Returns:
+            str: Everyone in it, with their status and what they're doing.
+        """
+        guild = getattr(self.channel, "guild", None)
+        if guild is None:
+            return "In a DM there's no channel list; it's just you and them."
+        target = find_channel(guild, channel_name) if channel_name.strip() else self.channel
+        if target is None:
+            names = ", ".join(c.name for c in [*guild.text_channels, *guild.voice_channels])
+            return f"No channel called {channel_name!r}. Channels here: {names}"
+        return describe_channel(target)
 
 
 def counted(tool: Callable, label: str, counts: dict[str, int]) -> Callable:

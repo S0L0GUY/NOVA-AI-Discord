@@ -128,3 +128,72 @@ async def search_gif(query: str, api_key: str, rating: str, rng: random.Random) 
             data = await response.json()
     results = [gif.get("url") for gif in data.get("data") or [] if gif.get("url")]
     return rng.choice(results[:5]) if results else None
+
+
+# Things small models write that no teenager texts. A sentence that starts
+# with one of these is dropped from her message.
+_FILLER = re.compile(
+    r"^(hope (you|your|ur|everyone|the|it)|i hope|let me know|feel free|"
+    r"(thanks|thank you) for (checking|welcoming|asking|reaching|sharing|the)|"
+    r"i'?m (glad|happy) (to|that)|happy to help|no worries! just|"
+    r"let'?s keep the|keep the (fun|vibes|good)|just dropping (a|in)|"
+    r"checking (in|out)|is there anything|how can i help|great question)",
+    re.IGNORECASE,
+)
+_SENTENCES = re.compile(r"[^.!?\n]+[.!?]*\s*")
+# Emoji ranges; 💀 is put back afterwards because it's the one she's allowed.
+_EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF☀-➿⬀-⯿️‍\U0001F1E6-\U0001F1FF]"
+)
+_CONTRACTIONS = {
+    "i'm": "im", "don't": "dont", "can't": "cant", "won't": "wont", "that's": "thats",
+    "it's": "its", "didn't": "didnt", "doesn't": "doesnt", "isn't": "isnt",
+    "i've": "ive", "i'll": "ill", "what's": "whats", "there's": "theres",
+    "wasn't": "wasnt", "haven't": "havent", "you're": "ur", "going to": "gonna",
+    "want to": "wanna", "kind of": "kinda", "got to": "gotta",
+}
+_CONTRACTION = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in _CONTRACTIONS) + r")\b", re.IGNORECASE
+)
+
+
+def text_like_a_teen(text: str) -> str:
+    """Rewrite a message so it reads like a teen texting, not a chatbot.
+
+    Drops chatbot filler sentences ("Hope you're having a great day!"),
+    markdown headings, and every emoji except 💀; then lowercases sentence
+    starts, drops apostrophes ("im", "dont") and trailing periods, and swaps
+    em dashes for commas. Words in ALL CAPS, links, code and mentions are left
+    alone.
+
+    Args:
+        text (str): The message the model wrote.
+
+    Returns:
+        str: The rewritten message, or "" if it was nothing but filler.
+    """
+    if "```" in text or "http" in text:
+        return text.strip()
+    text = text.replace("’", "'").replace("‘", "'")
+    text = re.sub(r"^\s*#+\s+", "", text, flags=re.MULTILINE)  # Markdown headings.
+    text = _EMOJI.sub(lambda m: m.group() if m.group() == "\U0001F480" else "", text)
+    text = re.sub(r"\s*[—–]\s*", ", ", text)  # Em and en dashes.
+    lines = []
+    for line in text.splitlines():
+        kept = [s for s in _SENTENCES.findall(line) if s.strip() and not _FILLER.match(s.strip())]
+        line = "".join(kept).strip()
+        if not line:
+            continue
+        line = _CONTRACTION.sub(lambda m: _CONTRACTIONS[m.group().lower()], line)
+        # Lowercase the first letter of each sentence, unless the word is ALL CAPS or "I".
+        line = re.sub(
+            r"(^|[.!?]\s+)([A-Z])([a-z])",
+            lambda m: m.group(1) + m.group(2).lower() + m.group(3),
+            line,
+        )
+        if not line.isupper():
+            line = re.sub(r"\bI\b", "i", line)
+        line = re.sub(r"(?<![.])\.$", "", line)  # Trailing period, but keep "...".
+        line = re.sub(r"(?<=\w)!$", "", line)  # A single polite "!" at the end.
+        lines.append(re.sub(r" {2,}", " ", line).strip(" ,"))
+    return "\n".join(lines)

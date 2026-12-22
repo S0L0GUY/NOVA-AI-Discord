@@ -27,14 +27,16 @@ from classes.agent_helpers import (
     save_json,
     utc_now,
 )
-from classes.agent_tools import ChatTools, MemoryTools, PlanningTools, SleepTools
+from classes.agent_tools import ChannelTools, ChatTools, MemoryTools, PlanningTools, SleepTools
 from classes.config import Config, ConfigFile
 from classes.dreams import Dreamer
 from classes.followups import FollowUps
+from classes.gemini_backend import GeminiChat, GeminiClient
 from classes.memory import MemoryManager
 from classes.mood import Mood, StatusRotation
 from classes.ollama_backend import OllamaChat, OllamaClient
 from classes.people import People
+from classes.presence import prompt_lines as channel_member_lines
 from classes.sleep import SleepCycle, SleepPlan, SleepState, sleep_window
 from constants import (
     FOLLOW_UPS_PATH,
@@ -68,7 +70,7 @@ _SLEEP_EVENTS = {
 
 
 class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA's live state lives here.
-    """Runs the LM Studio or Ollama model with tools for replying and for memory."""
+    """Runs the Gemini Live, LM Studio or Ollama model with tools for replying and for memory."""
 
     def __init__(
         self,
@@ -109,9 +111,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self.status = StatusRotation(self.rng)
         self.dreams = Dreamer(self, get_conversations)
 
-        # The LM Studio connection. The model handles one thing at a time.
+        # The AI connection. The model handles one thing at a time.
         self._exit_stack = AsyncExitStack()
-        self._client: Any = None  # lms.AsyncClient or OllamaClient.
+        self._client: Any = None  # GeminiClient, lms.AsyncClient or OllamaClient.
         self._client_target: Optional[tuple] = None  # What the client is connected to.
         self._backend_name = "LM Studio"
         self._model_name: Optional[str] = None
@@ -150,7 +152,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self.sent_ids: set[int] = set()
 
     async def __aenter__(self) -> "NovaAgent":
-        """Connect to LM Studio or Ollama (or try again later if it isn't running yet).
+        """Connect to Gemini Live, LM Studio or Ollama (or try again later if that fails).
 
         Returns:
             NovaAgent: This agent.
@@ -163,7 +165,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         return self
 
     async def __aexit__(self, *exc_info) -> None:
-        """Stop everything NOVA's doing and disconnect from LM Studio or Ollama.
+        """Stop everything NOVA's doing and disconnect from the AI.
 
         Args:
             *exc_info (Any): The exception being raised, if any (ignored).
@@ -882,7 +884,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         return config.system_prompt.strip() + (f"\n\nAbout you:\n{about_me}" if about_me else "")
 
     async def disconnect(self) -> None:
-        """Close the LM Studio / Ollama connection; the next request reconnects."""
+        """Close the AI connection; the next request reconnects."""
         try:
             await self._exit_stack.aclose()
         except Exception:
@@ -932,12 +934,14 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             system_prompt (str): The system prompt.
 
         Returns:
-            Any: An ``lmstudio.Chat`` or an ``OllamaChat``.
+            Any: A ``GeminiChat``, an ``lmstudio.Chat`` or an ``OllamaChat``.
         """
+        if config.ai_backend == "gemini":
+            return GeminiChat(system_prompt)
         return OllamaChat(system_prompt) if config.ai_backend == "ollama" else lms.Chat(system_prompt)
 
     async def get_model(self, config: Optional[Config] = None) -> Any:
-        """Get the model to use right now, picking up model changes in LM Studio or Ollama.
+        """Get the model to use right now, picking up model changes in config.yaml, LM Studio or Ollama.
 
         Reconnects if the AI connection in config.yaml changed.
 
@@ -945,10 +949,10 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             config (Optional[Config]): The current settings, or None to read them.
 
         Returns:
-            Any: The model (an LM Studio model handle or an ``OllamaModel``).
+            Any: The model (a ``GeminiModel``, an LM Studio model handle or an ``OllamaModel``).
 
         Raises:
-            Exception: If LM Studio or Ollama can't be reached or has no model.
+            Exception: If the AI can't be reached, has no model or (for Gemini) has no API key.
         """
         config = config or self.config.get()
         target = config.backend_target
@@ -959,8 +963,11 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             await self.disconnect()
             self._model_name = None
         if self._client is None:
-            if config.ai_backend == "ollama":
-                client: Any = OllamaClient(config.ollama_host, config.ollama_context_length)
+            client: Any
+            if config.ai_backend == "gemini":
+                client = GeminiClient()
+            elif config.ai_backend == "ollama":
+                client = OllamaClient(config.ollama_host, config.ollama_context_length)
             else:
                 client = lms.AsyncClient(config.lm_studio_host)
             self._client = await self._exit_stack.enter_async_context(client)
@@ -995,7 +1002,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             log.warning("This model isn't trained for tool use, so it may never reply.")
 
     async def _prepare_images(self, history: list[dict], config: Config, my_username: str) -> tuple[dict[str, int], list]:
-        """Upload images posted since NOVA's last message to LM Studio / Ollama.
+        """Get images posted since NOVA's last message ready for the AI.
 
         Older images aren't attached again, so she doesn't keep talking about
         a picture she's already responded to.
@@ -1049,6 +1056,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         local = datetime.now()
         sleep_note = self.sleep.prompt_note()
         people_lines = self._people_lines(config, history, my_name, dm_with, local)
+        member_lines = (
+            channel_member_lines(channel, config.channel_members_in_prompt) if config.channel_members_enabled else []
+        )
         history_lines = [
             format_message(m, my_name, image_numbers, self._model_can_see, number) for number, m in enumerate(history, start=1)
         ]
@@ -1064,6 +1074,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                 *self._memory_lines(config, dm_with),
                 "",
                 *(["People in this chat you know:", *people_lines, ""] if people_lines else []),
+                *([*member_lines, ""] if member_lines else []),
                 "Chat log, oldest first (times in UTC):",
                 *(history_lines or ["(no messages)"]),
                 "",
@@ -1151,6 +1162,8 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             tools.append(planning.note_about_person)
         if config.follow_ups_enabled:
             tools.append(planning.add_follow_up)
+        if config.channel_members_enabled and dm_with is None:
+            tools.append(ChannelTools(channel).check_channel)
 
         sleep_tools = SleepTools(self, config)
         if config.sleep_enabled and config.sleep_can_change_schedule:
@@ -1196,7 +1209,16 @@ def _situation(message: discord.Message, asked_by: Optional[discord.Message], wa
             "(You were away from your phone for a few minutes and just saw these "
             'messages. You can mention it casually if it fits, like "sorry was afk".)\n' + situation
         )
-    return situation
+    return situation + _VOICE_REMINDER
+
+
+# Small models drift back to chatbot talk, so her voice is repeated at the very
+# end of every prompt, where they pay the most attention.
+_VOICE_REMINDER = (
+    "\n(If you send something, text like yourself: a 17 year old gamer girl. Short, "
+    "lowercase, slang, lazy typos. Never \"hope you're having a great day\", \"let me know\", "
+    "or anything a customer service bot would say. Don't bring up servers, setups or pings unless someone asks.)"
+)
 
 
 def _where(channel: ChatChannel, dm_with: Optional[str]) -> list[str]:
