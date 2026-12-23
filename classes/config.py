@@ -109,6 +109,7 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
     voice_pause_seconds: float = 0.8
     voice_decides_when_to_speak: bool = True
     voice_leave_after_minutes: float = 1.0
+    voice_drop_in_minutes: float = 20.0  # 0: she only joins when asked.
 
     def sleep_times(self) -> dict:
         """Return the sleep schedule with real clock times.

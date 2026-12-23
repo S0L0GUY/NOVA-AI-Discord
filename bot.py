@@ -417,8 +417,15 @@ async def on_ready() -> None:
     store_ready.set()
     log.info("Server store updated.")
 
+    start_background_checks()
+
+
+def start_background_checks() -> None:
+    """Start the checks that repeat while NOVA runs, unless they're already going."""
     if not every_minute.is_running():
         every_minute.start()
+    if voice_chats is not None and not drop_into_voice.is_running():
+        drop_into_voice.start()
 
 
 @tasks.loop(minutes=1)
@@ -432,6 +439,17 @@ async def every_minute() -> None:
         await agent.tick(channels)
     except Exception as error:  # Never let this stop the loop.
         log.exception("Error in NOVA's background check: %r", error)
+
+
+@tasks.loop(seconds=15)
+async def drop_into_voice() -> None:
+    """Let NOVA join voice chats by herself (she keeps track of when it's time again)."""
+    if voice_chats is None:
+        return
+    try:
+        await voice_chats.drop_in(bot.guilds)
+    except Exception as error:  # Never let this stop the loop.
+        log.exception("Error while NOVA looked for a voice chat: %r", error)
 
 
 @bot.event

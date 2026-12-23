@@ -113,6 +113,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._loop = asyncio.get_running_loop()
         self._task: Optional[asyncio.Task] = None
         self._ending = False
+        self.sent_away = False  # Someone made her leave, so she shouldn't come back by herself.
 
         # The conversation with Gemini, open only while people are talking.
         self._connection = AsyncExitStack()
@@ -149,6 +150,15 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             Any: The channel (it changes if someone moves her).
         """
         return self.client.channel
+
+    @property
+    def ending(self) -> bool:
+        """Whether she's leaving, or has left.
+
+        Returns:
+            bool: True once the call is over.
+        """
+        return self._ending
 
     def people(self) -> list[Any]:
         """Return the people in the call, without bots.
@@ -691,6 +701,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         if self._listening:
             return "Someone started talking again. Listen first."
         self._speak_up()
+        self.sent_away = True
         self._leave_at = time.monotonic() + BYE_SECONDS
         return "You'll leave as soon as you stop talking."
 
@@ -726,6 +737,18 @@ async def _tell_people(channel: Any, where: Any = None) -> bool:
     return await _post(where or channel, NOTICE.format(channel=channel.name, prefix=COMMAND_PREFIX))
 
 
+def _count_people(channel: Any) -> int:
+    """Count the people in a voice channel, without bots.
+
+    Args:
+        channel (Any): The voice channel.
+
+    Returns:
+        int: How many there are.
+    """
+    return sum(not member.bot for member in channel.members)
+
+
 class VoiceChats:
     """The voice chats NOVA is in, at most one per server (Discord's limit for bots)."""
 
@@ -738,6 +761,8 @@ class VoiceChats:
         self.agent = agent
         self.calls: dict[int, VoiceCall] = {}
         self._joining = asyncio.Lock()
+        self._last_look = time.monotonic()  # When she last looked for a voice chat to drop in on.
+        self._stay_out: set[int] = set()  # Channels she was sent away from, until everyone has left them.
 
     async def join(self, member: Any, text_channel: Any) -> str:
         """Join the voice channel someone is in.
@@ -758,6 +783,64 @@ class VoiceChats:
             raise VoiceError("get in a voice channel first, then ask me again")
         if not isinstance(channel, discord.VoiceChannel):
             raise VoiceError("i can only join normal voice channels, not stages")
+        await self._join_channel(channel, text_channel)
+        return channel.name
+
+    async def drop_in(self, guilds: Any) -> None:
+        """Join a voice chat in each server without being asked, if it's time to look for one again.
+
+        Args:
+            guilds (Any): The servers she's in.
+        """
+        config = self.agent.config.get()
+        now = time.monotonic()
+        if config.voice_drop_in_minutes <= 0 or now - self._last_look < config.voice_drop_in_minutes * 60:
+            return
+        self._last_look = now
+        if not config.voice_enabled:
+            return
+        for guild in guilds:
+            if self.agent.sleep.state != SleepState.AWAKE:
+                return
+            channel = None if guild.id in self.calls else self._pick_channel(guild)
+            if channel is None:
+                continue
+            try:
+                await self._join_channel(channel, channel, only_if_free=True)
+            except VoiceError as error:
+                log.info("NOVA couldn't drop in on %s: %s", channel, error)
+
+    def _pick_channel(self, guild: Any) -> Any:
+        """Pick the voice channel with the most people that she can drop in on.
+
+        Args:
+            guild (Any): The server.
+
+        Returns:
+            Any: The channel, or None if there isn't one.
+        """
+        best, most = None, 0
+        for channel in guild.voice_channels:
+            count = _count_people(channel)
+            if count <= most or channel == guild.afk_channel or channel.id in self._stay_out:
+                continue
+            allowed = channel.permissions_for(guild.me)
+            full = channel.user_limit and len(channel.members) >= channel.user_limit and not allowed.move_members
+            if allowed.view_channel and allowed.connect and allowed.speak and not full:
+                best, most = channel, count
+        return best
+
+    async def _join_channel(self, channel: Any, text_channel: Any, only_if_free: bool = False) -> None:
+        """Join a voice channel, after telling the people in it that she's listening.
+
+        Args:
+            channel (Any): The voice channel.
+            text_channel (Any): Where she was asked to join, or the voice channel itself.
+            only_if_free (bool): Do nothing if she's already in a call in that server.
+
+        Raises:
+            VoiceError: If she can't, with the reason.
+        """
         if not self.agent.config.get().voice_enabled:
             raise VoiceError("voice is turned off in config.yaml (voice: enabled)")
         if not api_key():
@@ -769,6 +852,8 @@ class VoiceChats:
         async with self._joining:
             current = self.calls.get(channel.guild.id)
             if current is not None:
+                if only_if_free:
+                    return
                 if current.channel.id == channel.id:
                     raise VoiceError("im already in there with you")
                 await current.wait_ended()
@@ -776,7 +861,6 @@ class VoiceChats:
             if not await _tell_people(channel) and not await _tell_people(channel, text_channel):
                 raise VoiceError("i can't post in the voice channel's chat, so i can't tell people im listening")
             await self._connect(channel, text_channel)
-        return channel.name
 
     async def _connect(self, channel: Any, text_channel: Any) -> None:
         """Connect to a voice channel and start the call.
@@ -802,7 +886,9 @@ class VoiceChats:
 
         def ended() -> None:
             """Forget the call."""
-            self.calls.pop(guild_id, None)
+            ended_call = self.calls.pop(guild_id, None)
+            if ended_call is not None and ended_call.sent_away:
+                self._stay_out.add(ended_call.channel.id)
 
         try:
             call = VoiceCall(self.agent, client, text_channel, on_end=ended)
@@ -827,6 +913,7 @@ class VoiceChats:
         call = self.calls.get(guild.id) if guild else None
         if call is None:
             return False
+        call.sent_away = True
         await call.wait_ended()
         return True
 
@@ -842,11 +929,17 @@ class VoiceChats:
             before (Any): Where they were.
             after (Any): Where they are now.
         """
+        if before.channel == after.channel:
+            return
+        if after.channel is not None and not member.bot and _count_people(after.channel) <= 1:
+            self._stay_out.discard(after.channel.id)  # It was empty, so these are new people.
         call = self.calls.get(member.guild.id)
-        if call is None or before.channel == after.channel:
+        if call is None:
             return
         if member.id == member.guild.me.id:
             if after.channel is None:
+                # If she wasn't already leaving, someone disconnected her.
+                call.sent_away = call.sent_away or not call.ending
                 call.end()
             elif before.channel is not None:
                 call.moved()

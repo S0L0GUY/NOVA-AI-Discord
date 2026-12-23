@@ -403,6 +403,131 @@ def test_never_joins_without_telling_people(monkeypatch):
     asyncio.run(run())
 
 
+# ----- Dropping in by herself -------------------------------------------------
+
+
+def voice_channel(channel_id, *members, **extra):
+    """A voice channel she's allowed in."""
+    allowed = SimpleNamespace(view_channel=True, connect=True, speak=True, move_members=False)
+    fields = {"user_limit": 0, "permissions_for": lambda me: allowed, "posts": [], **extra}
+    channel = SimpleNamespace(id=channel_id, name=f"VC{channel_id}", members=list(members), **fields)
+
+    async def send(text):
+        channel.posts.append(text)
+
+    channel.send = send
+    return channel
+
+
+def server(*channels, afk=None):
+    guild = SimpleNamespace(id=9, me=person(99, "NOVA"), voice_channels=list(channels), afk_channel=afk)
+    for channel in channels:
+        channel.guild = guild
+    return guild
+
+
+def dropping_in(monkeypatch, agent=None):
+    """VoiceChats where it's time to look, and joining only writes down the channel."""
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    chats, joined = voice.VoiceChats(agent or fake_agent()), []
+    chats._last_look -= 21 * 60
+
+    async def connect(channel, text_channel):
+        joined.append(channel.id)
+
+    chats._connect = connect
+    return chats, joined
+
+
+def test_drops_in_on_the_fullest_channel_every_20_minutes(monkeypatch):
+    chats, joined = dropping_in(monkeypatch)
+    music = SimpleNamespace(bot=True)
+    bots, one, two = voice_channel(1, music, music, music), voice_channel(2, person(1, "Sam")), voice_channel(3)
+    guild = server(bots, one, two)
+    asyncio.run(chats.drop_in([guild]))
+    assert joined == [2] and "Google" in one.posts[0]  # One person is enough, and they're told.
+    two.members += [person(2, "Alex"), person(3, "Kim")]
+    asyncio.run(chats.drop_in([guild]))
+    assert joined == [2]  # Not time yet.
+    chats._last_look -= 20 * 60
+    asyncio.run(chats.drop_in([guild]))
+    assert joined == [2, 3]
+
+
+def test_does_not_drop_in_where_or_when_she_should_not(monkeypatch):
+    sam, alex = person(1, "Sam"), person(2, "Alex")
+    denied = SimpleNamespace(view_channel=True, connect=False, speak=True, move_members=False)
+    afk = voice_channel(1, sam)
+    full = voice_channel(2, sam, alex, user_limit=2)
+    private = voice_channel(3, sam, permissions_for=lambda me: denied)
+    empty = voice_channel(4)
+    chats, joined = dropping_in(monkeypatch)
+    asyncio.run(chats.drop_in([server(afk, full, private, empty, afk=afk)]))
+    assert not joined and not any(channel.posts for channel in (afk, full, private, empty))
+
+    guild = server(voice_channel(5, sam))
+    sleepy = fake_agent()
+    for state in (SleepState.ASLEEP, SleepState.BEDTIME, SleepState.WOKEN):
+        sleepy.sleep.state = state
+        chats, joined = dropping_in(monkeypatch, sleepy)
+        asyncio.run(chats.drop_in([guild]))
+        assert not joined
+    for setting in ({"voice_drop_in_minutes": 0}, {"voice_enabled": False}):
+        chats, joined = dropping_in(monkeypatch, fake_agent(**setting))
+        asyncio.run(chats.drop_in([guild]))
+        assert not joined
+    chats, joined = dropping_in(monkeypatch)
+    chats.calls[9] = object()  # Already in a call there.
+    asyncio.run(chats.drop_in([guild]))
+    assert not joined
+
+
+@pytest.mark.parametrize("how", ["!leave", "disconnected", "asked out loud", "by herself"])
+def test_stays_out_after_being_sent_away_until_everyone_left(monkeypatch, how):
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    real_call = voice.VoiceCall
+    monkeypatch.setattr(voice, "VoiceCall", lambda *a, **k: real_call(*a, **k, gemini=FakeGemini()))
+    sam = person(1, "Sam")
+    channel = voice_channel(5, sam)
+    guild = server(channel)
+    sam.guild = guild.me.guild = guild
+    here, nowhere = SimpleNamespace(channel=channel), SimpleNamespace(channel=None)
+
+    async def connect(**kwargs):
+        return FakeVoiceClient(channel)
+
+    channel.connect = connect
+
+    async def look(chats):
+        chats._last_look -= 21 * 60
+        await chats.drop_in([guild])
+        return 9 in chats.calls
+
+    async def run():
+        chats = voice.VoiceChats(fake_agent())
+        assert await look(chats)
+        call = chats.calls[9]
+        if how == "!leave":
+            assert await chats.leave(guild)
+        elif how == "disconnected":
+            chats.on_voice_state(guild.me, here, nowhere)
+        elif how == "asked out loud":
+            call.leave_call()
+        else:
+            call.end()
+            chats.on_voice_state(guild.me, here, nowhere)  # Discord reports that too.
+        await wait_for(lambda: not chats.calls)
+        assert await look(chats) == (how == "by herself")
+        channel.members.clear()
+        chats.on_voice_state(sam, here, nowhere)
+        channel.members.append(sam)
+        chats.on_voice_state(sam, nowhere, here)
+        assert 9 in chats.calls or await look(chats)
+        await chats.close()
+
+    asyncio.run(run())
+
+
 # ----- Is it for her? ---------------------------------------------------------
 
 

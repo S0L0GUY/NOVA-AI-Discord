@@ -363,10 +363,10 @@ channel_members:
   enabled: true
   in_prompt: 15         # Most online people named in her prompt (the rest are counted).
 
-# Talking in voice chats. Someone in a voice channel types !join (or asks her to
-# join), and !leave makes her go. This uses Gemini Live too and needs
-# GEMINI_API_KEY in .env. While she's in a call, what everyone says is sent to
-# Google; she posts a notice about that.
+# Talking in voice chats. She drops in by herself (see drop_in_minutes), or someone
+# in a voice channel types !join or asks her to. !leave makes her go. This uses
+# Gemini Live too and needs GEMINI_API_KEY in .env. While she's in a call, what
+# everyone says is sent to Google; she posts a notice about that.
 voice:
   enabled: true
   # How she sounds. Listen to the voices at https://aistudio.google.com and use
@@ -382,6 +382,10 @@ voice:
   decides_when_to_speak: true
   # Leave after being the only one in the call for this long.
   leave_after_minutes: 1
+  # How often she looks for a voice channel with people in it, joins the fullest
+  # one and says hi. Bots don't count. She doesn't do it at bedtime or while
+  # she's asleep. 0 = never, she only joins when someone asks.
+  drop_in_minutes: 20
 
 # While she's asleep, NOVA "dreams": she goes over the day's chats, saves
 # what's worth remembering, tidies her memories and people notes, and plans

@@ -41,15 +41,16 @@ python bot.py
 
 ## **Voice chats**
 
-Get in a voice channel and type `!join`, or ask her in a text channel to get in voice. `!leave` or asking her out loud makes her go. She also leaves when she's been alone for a minute, or when she falls asleep.
+Get in a voice channel and type `!join`, or ask her in a text channel to get in voice. She also drops in by herself: every 20 minutes she looks for a voice channel with at least one person in it (bots don't count), joins the fullest one and says hi. `!leave` or asking her out loud makes her go. She also leaves when she's been alone for a minute, or when she falls asleep.
 
 * **It needs** the packages in `requirements.txt` and a `GEMINI_API_KEY`. In Discord, she needs the **Connect** and **Speak** permissions, and **Send Messages** in the voice channel.
+* **When she drops in by herself:** she skips it at bedtime, while she's asleep, or if she's already in a call in that server. She also skips the AFK channel, stage channels, full channels, and ones she isn't allowed to join. If someone makes her leave, she doesn't drop in on that channel again until everyone has left it, but `!join` still works. Change how often with `drop_in_minutes`, or set it to 0 to turn it off.
 * **With several people:** Discord sends her each person's voice separately. If people talk over each other, she hears them one after the other, each with their name. She answers once everyone has been quiet for a moment.
 * **She decides when to speak.** She hears everything, and each time she chooses whether to answer by using a tool called `respond`. If she doesn't use it, nobody hears her. If she forgets it while answering someone who said her name, or the only other person in the call, she's heard anyway. Turn this off with `decides_when_to_speak: false`, and everything she comes up with is said out loud.
 * **Interrupting her** works by talking for about half a second. A short "mhm" or a laugh doesn't stop her.
 * **Ask her about a text channel**, like "what are they saying in general?". She reads the newest messages (up to 50) and tells you. She only looks in channels that everyone in the call can see, and she can't see pictures there.
 * **She can use** her memories and notes about people, and save new ones. What was said in a call isn't saved as text. Only her own lines are in the log.
-* **Settings** are under `voice` in `config.yaml`: how she sounds, how long she waits before answering, and turning voice off. Changes apply the next time she joins.
+* **Settings** are under `voice` in `config.yaml`: how she sounds, how long she waits before answering, and turning voice off. Changes apply the next time she joins (`drop_in_minutes` right away).
 
 **Tell people she's listening.** When she joins, she posts in the voice channel's chat that she's a bot and that what's said goes to Google. If she can't post that, she doesn't join. Many places require everyone's permission to record or pass on a conversation. The rules under [Privacy, cost and rules](#privacy-cost-and-rules) count for voice too, including the age limit.
 
