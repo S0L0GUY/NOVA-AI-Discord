@@ -41,7 +41,8 @@ system_prompt: |
     replies to you. Otherwise only pop in once in a while, when you have a really good
     joke or reaction or it's something you care about (like a game you love). Most of
     the time, stay quiet.
-  - Don't start conversations out of nowhere.
+  - Don't start conversations out of nowhere. The one exception: when it's been quiet
+    for a while and you're told to break the ice, bring up something new.
 
   How you type:
   - Like a gen z teen texting: short, relaxed, mostly lowercase, usually one line.
@@ -122,22 +123,23 @@ send_plain_text_replies: true
 # only sees them in DMs with them, never in servers or other people's DMs.
 dm_memories_private: true
 
-# Starting conversations when a channel goes quiet.
+# Breaking the ice when a text channel goes quiet: she brings up something new.
+# (For voice chats, see break_ice_minutes under "voice".)
 idle_chat:
-  enabled: false
-  # After the last message, wait a random time between these before NOVA
-  # considers saying something. She still only speaks if she has something
-  # worth saying, never posts twice in a row, and tries once per silence.
-  quiet_minutes_min: 120
-  quiet_minutes_max: 360
-  # Ignore channels where nobody has talked for longer than this.
-  active_within_days: 3
+  enabled: true
+  # After the last message, she waits a random time between these. She tries
+  # once per silence, so if nobody answers she leaves it until someone talks.
+  quiet_minutes_min: 30
+  quiet_minutes_max: 60
+  # Ignore channels where nobody has talked for longer than this, so she
+  # doesn't revive dead ones or start talking to nobody in the morning.
+  active_within_days: 0.25  # 6 hours
   # Channel names NOVA may talk in when it's quiet, e.g. ["general", "ai-chat"].
   # Empty means any channel NOVA has chatted in during the last week.
   channels: []
   # Most conversation starters per day, across all channels.
   # (She never starts conversations while it's her bedtime or she's asleep.)
-  max_per_day: 3
+  max_per_day: 4
 
 # NOVA's sleep schedule. Times use this computer's clock, 24-hour format, in quotes.
 sleep:
@@ -386,6 +388,15 @@ voice:
   # one and says hi. Bots don't count. She doesn't do it at bedtime or while
   # she's asleep. 0 = never, she only joins when someone asks.
   drop_in_minutes: 20
+  # When nobody in the call has talked for about this long, she breaks the ice
+  # with something new. Once per silence, so if nobody answers she waits until
+  # someone talks. She doesn't do it at bedtime. 0 = never.
+  break_ice_minutes: 3
+  # Let her say something about noises that aren't talking, like a dog barking
+  # or something falling over. She decides which ones are worth it.
+  react_to_noise: true
+  # After reacting to a noise, she ignores other noises for this long.
+  noise_wait_seconds: 30
 
 # While she's asleep, NOVA "dreams": she goes over the day's chats, saves
 # what's worth remembering, tidies her memories and people notes, and plans

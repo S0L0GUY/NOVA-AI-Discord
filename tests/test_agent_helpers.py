@@ -1,11 +1,14 @@
 """Tests for the small helpers the agent uses to build prompts."""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from classes.agent_helpers import (
     can_see_memory,
+    clock,
     dm_partner,
     final_answer,
+    format_message,
     load_json,
     looks_like_reply,
     messages_after,
@@ -13,7 +16,25 @@ from classes.agent_helpers import (
     private_tag,
     save_json,
     split_tags,
+    time_line,
 )
+
+
+def test_clock_is_how_people_say_it():
+    assert clock(datetime(2026, 12, 23, 0, 5)) == "Wednesday 12:05 AM"
+    assert clock(datetime(2026, 12, 23, 12, 0)) == "Wednesday 12:00 PM"
+    assert clock(datetime(2026, 12, 23, 15, 5)) == "Wednesday 3:05 PM"
+    assert "Wednesday 3:05 PM" in time_line(datetime(2026, 12, 23, 15, 5))
+    assert "December 23, 2026" in time_line(datetime(2026, 12, 23, 15, 5))
+
+
+def test_chat_log_times_are_local():
+    now = datetime.now().replace(second=0, microsecond=0)
+    sent = now.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+    line = format_message({"username": "@sam", "time_sent": sent, "content": "hi"}, "nova", {}, False, 1)
+    assert line == f"#1 [{now:%Y-%m-%d %H:%M}] @sam: hi"
+    assert not looks_like_reply(line)
+    assert "[broken] @sam" in format_message({"username": "@sam", "time_sent": "broken", "content": "hi"}, "nova", {}, False)
 
 
 def test_final_answer_drops_reasoning():

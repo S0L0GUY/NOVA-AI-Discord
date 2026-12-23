@@ -13,8 +13,9 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from classes.agent_helpers import ChatChannel
-from classes.ai_agent import NovaAgent
+from classes.ai_agent import NovaAgent, gifs_available
 from classes.config import ConfigFile
+from classes.help import build_help
 from classes.log_setup import log_task_errors, set_log_level, setup_logging
 from classes.memory import MemoryManager
 from classes.message_history import LocalServerManager
@@ -65,6 +66,31 @@ bot = commands.Bot(
     # NOVA can ping people, but never @everyone, @here or roles.
     allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
 )
+
+
+@bot.event
+async def setup_hook() -> None:
+    """Tell Discord which "/" commands NOVA has, when she logs in.
+
+    This replaces the whole list, so commands she no longer has disappear too.
+    """
+    try:
+        synced = await bot.tree.sync()
+        log.info("Updated her / commands: %s", ", ".join(command.name for command in synced))
+    except discord.HTTPException as error:  # She still works without them.
+        log.warning("Couldn't update her / commands: %r", error)
+
+
+@bot.tree.command(name="help_nova", description="See everything you can do with NOVA")
+async def help_command(interaction: discord.Interaction) -> None:
+    """Show what people can do with NOVA, only to the person who asked (the "/help_nova" command).
+
+    Args:
+        interaction (discord.Interaction): The use of the command, to answer.
+    """
+    settings = config.get()
+    embed = build_help(settings, voice_chats is not None and settings.voice_enabled, gifs_available(settings))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.command()  # type: ignore[arg-type]  # discord.py overload confuses mypy without strict optional

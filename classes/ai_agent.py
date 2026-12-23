@@ -24,6 +24,7 @@ from classes.agent_helpers import (
     my_name_in,
     people_in,
     save_json,
+    time_line,
     utc_now,
 )
 from classes.agent_tools import (
@@ -135,9 +136,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self._addressed: dict[int, discord.Message] = {}
         # Per channel: when NOVA will be back if she's "away from her phone".
         self._afk_until: dict[int, datetime] = {}
-        # For starting conversations in quiet channels: when each silence started
-        # and how long to wait for it, silences already tried, and when she last
-        # broke a silence (for the daily limit).
+        # For breaking the ice in quiet channels: when each silence started and how
+        # long to wait for it, the last thing a person said when she last tried,
+        # and when she broke a silence (for the daily limit).
         self._silence_wait: dict[int, tuple[str, float]] = {}
         self._silence_tried: dict[int, str] = {}
         self._silence_posts: list[datetime] = []
@@ -639,10 +640,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
     # ----- Quiet channels -------------------------------------------------
 
     async def check_quiet_channels(self, channels: Iterable[discord.TextChannel]) -> None:
-        """Maybe start a conversation in channels that have gone quiet.
+        """Break the ice in channels that have gone quiet, by bringing up something new.
 
-        Called every few minutes by tick(). Each silence gets at most one try,
-        and the model can still decide it has nothing worth saying.
+        Called every few minutes by tick(). Each silence gets at most one try.
 
         Args:
             channels (Iterable[discord.TextChannel]): The channels to check.
@@ -661,21 +661,24 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             if silence is None:
                 continue
 
-            self._silence_tried[channel.id] = self.get_history(channel)[-1]["time_sent"]
-            hours = silence.total_seconds() / 3600
-            quiet_text = f"{hours:.0f} hours" if hours >= 1.5 else "an hour"
-            log.info("#%s has been quiet for %s; NOVA is thinking of something to say.", channel, quiet_text)
+            said = _last_from_people(self.get_history(channel), f"@{channel.guild.me.name}")
+            self._silence_tried[channel.id] = said["time_sent"] if said else ""
+            minutes = silence.total_seconds() / 60
+            quiet_text = f"{minutes / 60:.0f} hours" if minutes >= 90 else f"{minutes:.0f} minutes"
+            log.info("#%s has been quiet for %s; NOVA is breaking the ice.", channel, quiet_text)
 
             async with self.model_lock:
                 acted = await self._respond_with_retries(
                     channel,
                     None,
-                    f"(Nobody has said anything here for about {quiet_text}. You can start "
-                    "a conversation if there's something natural to bring up: follow up on "
-                    "something from earlier or from your memories, share a thought, or ask "
-                    "someone how something went. Don't mention that the chat is quiet, and "
-                    'don\'t send generic openers like "hey guys" or "what\'s up". '
-                    "If nothing good comes to mind, do nothing.)",
+                    f"(Nobody has said anything here for about {quiet_text}. Break the ice: use "
+                    "send_message to bring up something new, not what the chat was just about. "
+                    "Pick something specific people here would want to answer: a hot take, a "
+                    "would-you-rather, a random thought, something from a game or your day, or "
+                    "something from your memories you haven't brought up yet. Don't mention that "
+                    'the chat is quiet, and don\'t send generic openers like "hey guys" or "what\'s '
+                    'up". Only do nothing if the last messages were about something serious or sad, '
+                    "where a random topic would be rude.)" + _VOICE_REMINDER,
                 )
             if acted:
                 self._silence_posts.append(utc_now())
@@ -698,11 +701,15 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         if not self._may_break_silence(channel, config, history, now):
             return None
         last = history[-1]
+        said = _last_from_people(history, f"@{channel.guild.me.name}")
+        if said is None:
+            return None
         try:
             silence = now - datetime.fromisoformat(last["time_sent"])
+            since_people = now - datetime.fromisoformat(said["time_sent"])
         except ValueError:
             return None
-        if silence > timedelta(days=config.idle_active_within_days):
+        if since_people > timedelta(days=config.idle_active_within_days):
             return None  # Dead channel; don't revive it.
 
         # Pick a random wait for each new silence so it doesn't feel scheduled.
@@ -730,12 +737,12 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         if channel.id in self._waiting or not channel.permissions_for(channel.guild.me).send_messages:
             return False
         my_name = f"@{channel.guild.me.name}"
-        # Never talk into silence twice in a row, and only try once per silence.
-        if (
-            not history
-            or history[-1]["username"] == my_name
-            or self._silence_tried.get(channel.id) == history[-1]["time_sent"]
-        ):
+        said = _last_from_people(history, my_name)
+        # Only try once until a person talks again, so she never talks to herself.
+        if said is None or self._silence_tried.get(channel.id) == said["time_sent"]:
+            return False
+        # If she had the last word before a restart, that may have been her trying already.
+        if history[-1]["username"] == my_name and history[-1].get("id") not in self.sent_ids:
             return False
         if config.idle_channels:
             return True
@@ -818,7 +825,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         model = await self.get_model(config)
         images_note = IMAGES_VISIBLE_NOTE if self._model_can_see else IMAGES_HIDDEN_NOTE
-        gif_note = f"\n{GIF_NOTE}" if _gifs_available(config) else ""
+        gif_note = f"\n{GIF_NOTE}" if gifs_available(config) else ""
         chat = GeminiChat(f"{self.persona(config)}\n\n{TOOL_INSTRUCTIONS}\n\n{images_note}{gif_note}")
         history = self.get_history(channel)[-config.history_length :]
         image_numbers, image_handles = await self._prepare_images(history, config, f"@{my_name_in(channel)}")
@@ -1036,8 +1043,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         return "\n".join(
             [
                 *_where(channel, dm_with),
-                f"Current time (UTC): {utc_now().isoformat(timespec='seconds')}",
-                f"Your local time: {local:%A %H:%M}",
+                time_line(local),
                 f"Your username: @{my_name}",
                 *self._about_you(config, local),
                 "",
@@ -1046,7 +1052,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                 "",
                 *(["People in this chat you know:", *people_lines, ""] if people_lines else []),
                 *([*member_lines, ""] if member_lines else []),
-                "Chat log, oldest first (times in UTC):",
+                "Chat log, oldest first (times in your time zone):",
                 *(history_lines or ["(no messages)"]),
                 "",
                 *([sleep_note, ""] if sleep_note else []),
@@ -1079,7 +1085,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                 "",
                 f"Server: {channel.guild.name}",
                 f"Voice channel: {channel.name}",
-                f"Your local time: {local:%A %H:%M}",
+                time_line(local),
                 *self._about_you(config, local),
                 "",
                 "In the call when you joined:",
@@ -1187,7 +1193,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         tools: list[Callable] = []
         if allow_send:
             tools.append(chat_tools.send_message)
-            if _gifs_available(config):
+            if gifs_available(config):
                 tools.append(chat_tools.send_gif)
         if chat_tools.message is not None:
             tools.append(chat_tools.react)
@@ -1211,6 +1217,19 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         return tools + StatusTools(self, config).tools()
 
 
+def _last_from_people(history: list[dict], my_username: str) -> Optional[dict]:
+    """Return the newest message that isn't NOVA's own.
+
+    Args:
+        history (list[dict]): The chat log, oldest first.
+        my_username (str): NOVA's username with @.
+
+    Returns:
+        Optional[dict]: The message, or None if there isn't one.
+    """
+    return next((m for m in reversed(history) if m["username"] != my_username), None)
+
+
 def _in_voice(message: Optional[discord.Message]) -> bool:
     """Check whether whoever wrote a message is in a voice channel, so NOVA could join them.
 
@@ -1224,7 +1243,7 @@ def _in_voice(message: Optional[discord.Message]) -> bool:
     return state is not None and state.channel is not None
 
 
-def _gifs_available(config: Config) -> bool:
+def gifs_available(config: Config) -> bool:
     """Check whether NOVA can send GIFs.
 
     Args:

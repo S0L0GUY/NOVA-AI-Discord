@@ -15,6 +15,7 @@ from classes.agent_helpers import (
     messages_after,
     people_in,
     save_json,
+    time_line,
     utc_now,
 )
 from classes.agent_tools import MemoryTools, PlanningTools, counted
@@ -191,7 +192,7 @@ class Dreamer:
         return "\n".join(
             [
                 f"Today's chat in: {where}",
-                f"Your local time: {datetime.now():%A %Y-%m-%d %H:%M}",
+                time_line(datetime.now()),
                 f"Your username: @{my_name}",
                 "",
                 "Your memories:",
@@ -200,7 +201,7 @@ class Dreamer:
                 "What you know about the people here:",
                 *(people_lines or ["(nothing yet)"]),
                 "",
-                "The chat, oldest first (times in UTC):",
+                "The chat, oldest first (times in your time zone):",
                 *(format_message(m, my_name, {}, False) for m in messages),
                 "",
                 "(Go over this chat and update your memories, people notes and follow-ups. Write (done) when finished.)",

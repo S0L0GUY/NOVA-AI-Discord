@@ -65,11 +65,11 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
     max_attempts: int = 3
     retry_delays_seconds: tuple[float, ...] = (3.0, 10.0)
     idle_enabled: bool = True
-    idle_quiet_minutes_min: float = 120.0
-    idle_quiet_minutes_max: float = 360.0
-    idle_active_within_days: float = 3.0
+    idle_quiet_minutes_min: float = 30.0
+    idle_quiet_minutes_max: float = 60.0
+    idle_active_within_days: float = 0.25
     idle_channels: tuple[str, ...] = ()
-    idle_max_per_day: int = 3
+    idle_max_per_day: int = 4
     sleep_enabled: bool = True
     sleep_can_change_schedule: bool = True
     # (day, bedtime, wake-up time) for each night that has a bedtime.
@@ -110,6 +110,9 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
     voice_decides_when_to_speak: bool = True
     voice_leave_after_minutes: float = 1.0
     voice_drop_in_minutes: float = 20.0  # 0: she only joins when asked.
+    voice_break_ice_minutes: float = 3.0  # 0: she never talks into a silence.
+    voice_react_to_noise: bool = True
+    voice_noise_wait_seconds: float = 30.0  # The least time between two reactions to noises.
 
     def sleep_times(self) -> dict:
         """Return the sleep schedule with real clock times.

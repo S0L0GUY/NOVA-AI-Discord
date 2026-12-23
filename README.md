@@ -7,9 +7,12 @@ A Simplistic version of NOVA-AI that runs in Discord, powered by Google's Gemini
 * **Talks in voice chats.** She listens to everyone, knows who said what, and answers out loud. See [Voice chats](#voice-chats).
 * **Remembers things.** She saves memories and notes about people. Notes last 3 days, short-term memories 7 days, and long-term ones until they're deleted. What she learns in a DM stays in DMs with that person.
 * **Has a life.** She has a bedtime, moods, energy and a changing Discord status. At night she "dreams": she goes over the day's chats and tidies her memories.
+* **Breaks the ice.** When a text channel or a voice chat she's in goes quiet, she brings up something new. See [Breaking the ice](#breaking-the-ice).
 * **Follows up.** If someone mentions a test or a trip, she asks later how it went.
 * **Knows who's around.** She sees who's online in the channel and who's in voice, and can check other channels.
 * **Shows you what she's up to** in a [dashboard](#the-dashboard).
+
+Type `/help_nova` in Discord to see everything you can do with her. Only you see the answer.
 
 Her personality, sleep schedule and every other setting are in `config.yaml`, with an explanation next to each one. Anyone in the server can also use `!read_messages 10`, which prints the channel's last 10 messages to her log.
 
@@ -39,6 +42,13 @@ The other settings in `.env.example` are for the web dashboard and Docker, expla
 python bot.py
 ```
 
+## **Breaking the ice**
+
+When people stop talking for a while, she brings up something new. She tries once per silence: if nobody answers, she leaves it until someone talks again. She doesn't do it at bedtime or while she's asleep.
+
+* **In text channels:** 30 to 60 minutes after the last message, up to 4 times a day in total. Only in channels where she has chatted in the last week and someone has talked in the last 6 hours. She skips it if the last messages were about something serious. Change this under `idle_chat` in `config.yaml`; list channel names in `channels` to choose where she may do it.
+* **In a voice chat she's in:** after about 3 to 4.5 minutes without anyone talking, unless everyone is deafened. Change `break_ice_minutes` under `voice`, or set it to 0 to turn it off.
+
 ## **Voice chats**
 
 Get in a voice channel and type `!join`, or ask her in a text channel to get in voice. She also drops in by herself: every 20 minutes she looks for a voice channel with at least one person in it (bots don't count), joins the fullest one and says hi. `!leave` or asking her out loud makes her go. She also leaves when she's been alone for a minute, or when she falls asleep.
@@ -47,10 +57,11 @@ Get in a voice channel and type `!join`, or ask her in a text channel to get in 
 * **When she drops in by herself:** she skips it at bedtime, while she's asleep, or if she's already in a call in that server. She also skips the AFK channel, stage channels, full channels, and ones she isn't allowed to join. If someone makes her leave, she doesn't drop in on that channel again until everyone has left it, but `!join` still works. Change how often with `drop_in_minutes`, or set it to 0 to turn it off.
 * **With several people:** Discord sends her each person's voice separately. If people talk over each other, she hears them one after the other, each with their name. She answers once everyone has been quiet for a moment.
 * **She decides when to speak.** She hears everything, and each time she chooses whether to answer by using a tool called `respond`. If she doesn't use it, nobody hears her. If she forgets it while answering someone who said her name, or the only other person in the call, she's heard anyway. Turn this off with `decides_when_to_speak: false`, and everything she comes up with is said out loud.
+* **She can react to noises** that aren't talking, like a dog barking or something falling over. She picks which ones are worth it, using a tool called `react_to_noise`, and then ignores other noises for 30 seconds. Change that with `noise_wait_seconds`, or turn it off with `react_to_noise: false`. She can only hear what Discord sends, and Discord's noise suppression (each person's **User Settings > Voice & Video**) removes most noises before they reach her.
 * **Interrupting her** works by talking for about half a second. A short "mhm" or a laugh doesn't stop her.
 * **Ask her about a text channel**, like "what are they saying in general?". She reads the newest messages (up to 50) and tells you. She only looks in channels that everyone in the call can see, and she can't see pictures there.
 * **She can use** her memories and notes about people, and save new ones. What was said in a call isn't saved as text. Only her own lines are in the log.
-* **Settings** are under `voice` in `config.yaml`: how she sounds, how long she waits before answering, and turning voice off. Changes apply the next time she joins (`drop_in_minutes` right away).
+* **Settings** are under `voice` in `config.yaml`: how she sounds, how long she waits before answering, and turning voice off. Changes apply the next time she joins (`drop_in_minutes` and `break_ice_minutes` right away).
 
 **Tell people she's listening.** When she joins, she posts in the voice channel's chat that she's a bot and that what's said goes to Google. If she can't post that, she doesn't join. Many places require everyone's permission to record or pass on a conversation. The rules under [Privacy, cost and rules](#privacy-cost-and-rules) count for voice too, including the age limit.
 
@@ -205,6 +216,7 @@ The tests don't need Discord, an AI or any keys. The code checks are described i
 | --- | --- |
 | `bot.py` | Connects to Discord and passes messages to NOVA |
 | `classes/ai_agent.py`, `classes/agent_tools.py` | Decide when and how she responds, and the tools she uses |
+| `classes/help.py` | What `/help_nova` says. Update it when she learns something new |
 | `classes/gemini_backend.py` | Connects to Gemini Live |
 | `classes/tool_calls.py` | Describes her tools to the model and runs its calls with the right types |
 | `classes/voice.py` | Voice chats: joining, leaving, and the conversation with Gemini Live |

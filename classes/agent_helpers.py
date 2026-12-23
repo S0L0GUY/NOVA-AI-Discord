@@ -50,6 +50,47 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def clock(now: datetime) -> str:
+    """Return the day and time the way people say them.
+
+    Args:
+        now (datetime): The local time.
+
+    Returns:
+        str: Like "Wednesday 3:05 PM".
+    """
+    return f"{now:%A} {now.hour % 12 or 12}:{now:%M} {'AM' if now.hour < 12 else 'PM'}"
+
+
+def time_line(now: datetime) -> str:
+    """Tell NOVA the time, date and time zone, for her prompts.
+
+    Args:
+        now (datetime): The local time.
+
+    Returns:
+        str: Like "It's now Wednesday 3:05 PM where you are. Date: December 23, 2026. Time zone: UTC-0800."
+    """
+    zone = f"{now.astimezone():%z}"
+    return f"It's now {clock(now)} where you are. Date: {now:%B} {now.day}, {now.year}. Time zone: UTC{zone}."
+
+
+def _local_time(time_sent: str) -> str:
+    """Convert a server store time to NOVA's local time, for the chat log.
+
+    Args:
+        time_sent (str): A UTC time without a timezone.
+
+    Returns:
+        str: Like "2026-12-23 15:05", or `time_sent` itself if it's broken.
+    """
+    try:
+        sent = datetime.fromisoformat(time_sent).replace(tzinfo=timezone.utc)
+        return sent.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return time_sent
+
+
 # The model saying that it used its memory tools, like "Saved that to my memories."
 _SAVING_TALK = re.compile(r"\b(sav|add|updat|stor)(ed|ing)\b.*\bmemor(y|ies)\b")
 
@@ -240,12 +281,12 @@ def format_message(
         number (Optional[int]): The line's number (#1, #2, ...), or None for no number.
 
     Returns:
-        str: The line, like "#3 [2026-11-29T20:30:00] @alice: hi [image 1]".
+        str: The line, like "#3 [2026-11-29 20:30] @alice: hi [image 1]", in local time.
     """
     author = message["username"]
     if author == f"@{my_name}":
         author += " (you)"
-    line = f"[{message['time_sent']}] {author}: {message['content']}"
+    line = f"[{_local_time(message['time_sent'])}] {author}: {message['content']}"
     if number is not None:
         line = f"#{number} {line}"
     for image in message.get("images") or []:

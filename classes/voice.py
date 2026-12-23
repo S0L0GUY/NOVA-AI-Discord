@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from contextlib import AsyncExitStack
 from datetime import datetime
@@ -27,9 +28,10 @@ from discord.ext import voice_recv
 from google import genai
 from google.genai import types
 
+from classes.agent_helpers import clock
 from classes.gemini_backend import DEFAULT_MODEL, api_key, call_tool, declare_tool
 from classes.sleep import SleepState
-from classes.voice_attention import says_name
+from classes.voice_attention import has_words, says_name
 from classes.voice_audio import HEARD_RATE, SoundInbox, Speech, VoiceListener
 from classes.voice_turns import End, Sound, Speaker, Start, Step, TurnTaker
 from constants import COMMAND_PREFIX
@@ -63,6 +65,13 @@ NOTICE = (
 # Gemini thinks she said everything it came up with, so it's told when that's not so.
 _UNHEARD = "[You didn't call respond last time, so nobody heard what you said. That's fine if it wasn't for you.]"
 
+_BREAK_ICE = (
+    "[Nobody has said anything for a few minutes. In the call: {names}. Break the ice: bring up something new, "
+    "not what you were all just talking about. Pick something specific they'd want to answer, like a hot take, a "
+    "would-you-rather, a random thought, or something from your memories you haven't brought up yet. One or two "
+    "short sentences. Don't mention that it's quiet. They can hear you, so just say it.]"
+)
+
 
 class VoiceError(Exception):
     """Why NOVA can't join, in words for the person who asked."""
@@ -79,6 +88,19 @@ def _label(member: Any) -> str:
     """
     name = " ".join(member.display_name.replace("[", "(").replace("]", ")").split())
     return name[:40] or member.name
+
+
+def _can_hear(member: Any) -> bool:
+    """Check whether someone in a call can hear it.
+
+    Args:
+        member (Any): The member.
+
+    Returns:
+        bool: False if they're deafened.
+    """
+    state = getattr(member, "voice", None)
+    return state is None or not (state.self_deaf or state.deaf)
 
 
 class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything about one call.
@@ -126,6 +148,11 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._last_active = self._opened_at = time.monotonic()
         self._connected_at = self._last_active  # When Discord was last known to be connected.
 
+        # For breaking the ice when nobody talks.
+        self._quiet_since = self._last_active
+        self._ice_wait = random.uniform(1, 1.5)  # Times break_ice_minutes, so it doesn't feel scheduled.
+        self._broke_ice = False  # She already tried during this silence.
+
         self._speech: Optional[Speech] = None  # What she's saying.
         self._answering = False  # Gemini is in the middle of an answer.
         self._interrupted = False  # Ignore the rest of an answer somebody talked over.
@@ -134,11 +161,13 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._held: list[bytes] = []  # What she says without having called respond.
         self._heard: list[str] = []  # What people said this turn, in words. Never saved or logged.
         self._calling: set[asyncio.Task] = set()  # Tools that are running.
+        self._noise_at: Optional[float] = None  # When she last reacted to a noise.
         self._leave_at: Optional[float] = None  # When she may go, once she has stopped talking.
         self._said: list[str] = []
         self._tools: dict[str, Callable] = {}
         self._names: dict[int, str] = {}
         self._notes: list[str] = []  # Things to tell her when the next person talks.
+        self._told_time = ""  # The last time she was given, like "Wednesday 3:05 PM".
         self._alone_since: Optional[float] = None
         self._moving: Optional[asyncio.Task] = None
 
@@ -311,10 +340,47 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             return
         try:
             await self._send(activity_start=types.ActivityStart())
+            await self._send_notes()
             await self._send(text=greeting)
             await self._send(activity_end=types.ActivityEnd())
         except Exception as error:
             await self._connection_failed(error)
+
+    async def _send_notes(self) -> None:
+        """Tell her what she should know before she answers, like the time and who joined."""
+        # Her prompt only has the time the call connected, and calls can go on for hours.
+        now = clock(datetime.now())
+        if now != self._told_time:
+            await self._send(text=f"[It's {now}.]")
+            self._told_time = now
+        for note in self._notes:
+            await self._send(text=note)
+        self._notes.clear()
+
+    async def _break_ice(self, now: float, heard: bool) -> None:
+        """Have her bring up something new if nobody has talked for a while. Once per silence.
+
+        Args:
+            now (float): The time in seconds.
+            heard (bool): Whether someone is talking.
+        """
+        if heard:
+            self._broke_ice = False
+            self._ice_wait = random.uniform(1, 1.5)
+        if heard or self.talking:
+            self._quiet_since = now
+            return
+        minutes = self.agent.config.get().voice_break_ice_minutes
+        if self._broke_ice or minutes <= 0 or now - self._quiet_since < minutes * 60 * self._ice_wait:
+            return
+        listeners = [member for member in self.people() if _can_hear(member)]
+        if not listeners or self.agent.sleep.state != SleepState.AWAKE or self._leave_at is not None:
+            return
+        self._broke_ice = True
+        log.info("It's been quiet in %s; NOVA is breaking the ice.", self.channel)
+        self._hold_back()
+        self._speaking_up = True  # Like her "hi", this is always heard.
+        await self._greet(_BREAK_ICE.format(names=", ".join(_label(member) for member in listeners)))
 
     async def _pass_on(self, now: float) -> None:
         """Send whatever people said since last time.
@@ -334,6 +400,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
 
         steps = self.turns.step(now, self.talking)
         await self._rest_if_quiet(now, bool(steps))
+        await self._break_ice(now, bool(steps))
         if not steps or not await self._connected(now):
             return
         try:
@@ -365,11 +432,9 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             self._hold_back()
             self._listening = True
             await self._send(activity_start=types.ActivityStart())
-            for note in self._notes:
-                await self._send(text=note)
-            self._notes.clear()
+            await self._send_notes()
         elif isinstance(step, Speaker):
-            await self._send(text=f"[{self._names.get(step.user_id, 'Someone')} is talking:]")
+            await self._send(text=f"[From {self._names.get(step.user_id, 'Someone')}'s mic:]")
         elif isinstance(step, Sound):
             for start in range(0, len(step.pcm), _MAX_SOUND_BYTES):
                 piece = step.pcm[start : start + _MAX_SOUND_BYTES]
@@ -378,7 +443,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             names = [self._names.get(user_id, "Someone") for user_id in step.speakers]
             if len(names) > 1:
                 # Gemini doesn't promise to keep text and sound in order, so say it again.
-                await self._send(text=f"[Who talked just now, in order: {', '.join(names)}]")
+                await self._send(text=f"[Who you heard just now, in order: {', '.join(names)}]")
             self._listening = False
             await self._send(activity_end=types.ActivityEnd())
             self._interrupted = False
@@ -414,7 +479,10 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             return
         me = self.channel.guild.me
         others = [_label(member) for member in self.channel.members if member.id != me.id]
-        if len(self.people()) <= 1 or says_name("".join(self._heard), ["nova", me.name, me.display_name], others):
+        heard = "".join(self._heard)
+        # With one person, whatever they say is for her, but a noise isn't.
+        alone = len(self.people()) <= 1 and has_words(heard)
+        if alone or says_name(heard, ["nova", me.name, me.display_name], others):
             log.debug("NOVA forgot to call respond, but was talked to.")
             self._speak_up()
 
@@ -675,6 +743,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         is_text = isinstance(self.text_channel, discord.TextChannel)
         return [
             self.respond,
+            *([self.react_to_noise] if self.agent.config.get().voice_react_to_noise else []),
             self.leave_call,
             *self.agent.voice_tools(self.channel, self.text_channel.id if is_text else None),
         ]
@@ -689,6 +758,27 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         """
         if self._listening:
             return "Someone started talking again. Listen first."
+        self._speak_up()
+        return "They can hear you now. Say it."
+
+    def react_to_noise(self) -> str:
+        """Speak in the call about a noise you just heard, when nobody said any words. Call it first, then talk.
+
+        Use it for noises a friend would say something about, like a dog barking, a crash, a loud sneeze or music.
+        Say one short thing that fits the noise, or ask what it was if you can't tell. Don't use it for breathing,
+        typing, clicks, static or a steady hum.
+
+        Returns:
+            str: What happens next.
+        """
+        if self._listening:
+            return "Someone started talking again. Listen first."
+        now = time.monotonic()
+        wait = self.agent.config.get().voice_noise_wait_seconds
+        if self._noise_at is not None and now - self._noise_at < wait:
+            return "You reacted to a noise just now, so let this one go. Say nothing."
+        self._noise_at = now
+        log.info("NOVA is reacting to a noise.")
         self._speak_up()
         return "They can hear you now. Say it."
 

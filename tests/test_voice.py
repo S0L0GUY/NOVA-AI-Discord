@@ -16,7 +16,7 @@ from classes import voice  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.agent_tools import CallChannelTools  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.config import Config  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.sleep import SleepState  # noqa: E402  # pylint: disable=wrong-import-position
-from classes.voice_attention import says_name  # noqa: E402  # pylint: disable=wrong-import-position
+from classes.voice_attention import has_words, says_name  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.voice_audio import VoiceListener  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.voice_turns import End, Sound, Speaker, Start, TurnTaker  # noqa: E402  # pylint: disable=wrong-import-position
 
@@ -155,7 +155,8 @@ class FakeGemini:
         pass
 
     def texts(self):
-        return [item["text"] for item in self.sent if "text" in item]
+        """Every note she got, except the time (it changes while the tests run)."""
+        return [item["text"] for item in self.sent if "text" in item and not item["text"].startswith("[It's ")]
 
 
 class FakeVoiceClient:
@@ -277,10 +278,25 @@ def test_greets_then_answers_a_group():
     run_call(gemini, scenario)
     texts = gemini.texts()
     assert "Sam, Alex" in texts[0]
-    assert texts[1:] == ["[Sam is talking:]", "[Alex is talking:]", "[Who talked just now, in order: Sam, Alex]"]
+    assert texts[1:] == ["[From Sam's mic:]", "[From Alex's mic:]", "[Who you heard just now, in order: Sam, Alex]"]
     config = gemini.configs[0]
     assert config.realtime_input_config.automatic_activity_detection.disabled
     assert config.speech_config.voice_config.prebuilt_voice_config.voice_name == "Leda"
+
+
+def test_is_told_the_time_again_when_it_changes(monkeypatch):
+    times = iter(["Friday 9:41 PM", "Friday 9:41 PM", "Friday 9:42 PM"])
+    monkeypatch.setattr(voice, "clock", lambda now: next(times))
+    gemini = FakeGemini()
+
+    async def scenario(call, client):
+        await wait_for(lambda: gemini.sent)
+        await call._send_notes()
+        await call._send_notes()
+
+    run_call(gemini, scenario)
+    told = [item["text"] for item in gemini.sent if item.get("text", "").startswith("[It's ")]
+    assert told == ["[It's Friday 9:41 PM.]", "[It's Friday 9:42 PM.]"]
 
 
 def test_talking_over_nova_stops_her_and_drops_the_rest():
@@ -363,6 +379,44 @@ def test_quiet_calls_hang_up_on_gemini_until_someone_talks(monkeypatch):
 
     run_call(gemini, scenario)
     assert "[Kim (x) (@kim [x]) joined the call.]" in gemini.texts()
+
+
+def test_breaks_the_ice_once_per_silence():
+    gemini = FakeGemini(says("yo"), says("would u rather"), [], says("ok new topic"))
+    agent = fake_agent(voice_break_ice_minutes=0.4 / 60)
+
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        call.on_move(person(3, "Kim"), joined=False)
+        await after_greeting(call, client)  # Heard without calling respond.
+        await asyncio.sleep(1)
+        assert client.playing is None and len(gemini.answers) == 2  # Nobody answered, so she leaves it.
+        await talk(call, client.channel.members[0], 0.4)
+        await after_greeting(call, client)
+
+    run_call(gemini, scenario, agent)
+    asked = [text for text in gemini.texts() if "Break the ice" in text]
+    assert len(asked) == 2 and "Sam, Alex" in asked[0]
+    assert "[Kim (@kim) left the call.]" in gemini.texts()
+
+
+@pytest.mark.parametrize("why", ["off", "bedtime", "deafened"])
+def test_does_not_break_the_ice_when_she_should_not(why):
+    gemini = FakeGemini(says("yo"), says("would u rather"))
+    agent = fake_agent(voice_break_ice_minutes=0 if why == "off" else 0.1 / 60)
+    if why == "bedtime":
+        agent.sleep.state = SleepState.BEDTIME
+
+    async def scenario(call, client):
+        if why == "deafened":
+            for member in client.channel.members:
+                member.voice = SimpleNamespace(self_deaf=True, deaf=False)
+        await after_greeting(call, client)
+        await asyncio.sleep(0.6)
+        assert client.playing is None
+
+    run_call(gemini, scenario, agent)
+    assert not any("Break the ice" in text for text in gemini.texts())
 
 
 def test_leaves_when_alone_or_asleep():
@@ -613,6 +667,57 @@ def test_is_heard_without_respond_when_alone_with_someone_or_turned_off():
     run_call(FakeGemini(says("yo"), [hears("what now"), *says("idk")]), alone)
     agent = fake_agent(voice_decides_when_to_speak=False)
     run_call(FakeGemini(says("yo"), [hears("what now"), *says("idk")]), scenario, agent)
+
+
+# ----- Noises that aren't talking ---------------------------------------------
+
+
+@pytest.mark.parametrize("text, words", [("", False), ("<noise>", False), ("<noise> hi", True), ("노바", True)])
+def test_noises_are_not_words(text, words):
+    assert has_words(text) == words
+
+
+def test_reacts_to_a_noise_but_not_to_the_next_one_right_away():
+    noise = [uses("react_to_noise"), *says("was that ur dog")]
+    gemini = FakeGemini(says("yo"), noise, noise, noise)
+    agent = fake_agent(voice_noise_wait_seconds=30)
+
+    async def scenario(call, client):
+        sam = client.channel.members[0]
+        await after_greeting(call, client)
+        await talk(call, sam, 0.3)
+        await after_greeting(call, client)
+        await quiet_after(call, client, sam)
+        call._noise_at -= 30
+        await talk(call, sam, 0.3)
+        await after_greeting(call, client)
+
+    run_call(gemini, scenario, agent)
+    outputs = [result.response["output"] for result in gemini.results]
+    assert ["let this one go" in output for output in outputs] == [False, True, False]
+
+
+def test_a_noise_is_not_taken_for_talking_to_her_when_alone_with_someone():
+    gemini = FakeGemini(says("yo"), says("huh"), [hears("<noise>"), *says("what")], [*says("idk"), hears("what now")])
+
+    async def scenario(call, client):
+        sam = client.channel.members[0]
+        client.channel.members.pop()
+        await after_greeting(call, client)
+        await quiet_after(call, client, sam)
+        await quiet_after(call, client, sam)
+        await talk(call, sam, 0.4)
+        await after_greeting(call, client)  # The words came in after her answer.
+
+    run_call(gemini, scenario)
+
+
+def test_reacting_to_noises_can_be_turned_off():
+    for on in (True, False):
+        gemini = FakeGemini(says("yo"))
+        run_call(gemini, after_greeting, fake_agent(voice_react_to_noise=on))
+        names = [tool.name for tool in gemini.configs[0].tools[0].function_declarations]
+        assert ("react_to_noise" in names) == on
 
 
 # ----- Reading text channels during a call -----------------------------------

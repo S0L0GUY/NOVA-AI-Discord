@@ -24,6 +24,18 @@ def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
 
+def has_words(text: str) -> bool:
+    """Check whether a transcript has words in it, not only noises.
+
+    Args:
+        text (str): What was heard. Gemini writes noises like "<noise>".
+
+    Returns:
+        bool: True if someone said something.
+    """
+    return bool(_words(re.sub(r"<[^<>]*>", " ", text)))
+
+
 def says_name(text: str, my_names: Iterable[str], other_names: Iterable[str]) -> bool:
     """Check whether NOVA's name was said, allowing for small mistakes in the transcript.
 
