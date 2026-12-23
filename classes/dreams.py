@@ -19,6 +19,7 @@ from classes.agent_helpers import (
 )
 from classes.agent_tools import MemoryTools, PlanningTools, counted
 from classes.config import Config
+from classes.gemini_backend import GeminiChat
 from classes.sleep import SleepState
 from constants import DREAM_INSTRUCTIONS, DREAMS_PATH, MAX_DREAM_ROUNDS
 
@@ -155,7 +156,7 @@ class Dreamer:
         counts: dict[str, int] = {}
         try:
             model = await self.agent.get_model(config)
-            chat = self.agent.new_chat(config, f"{self.agent.persona(config)}\n\n{DREAM_INSTRUCTIONS}")
+            chat = GeminiChat(f"{self.agent.persona(config)}\n\n{DREAM_INSTRUCTIONS}")
             chat.add_user_message(self._prompt(convo, messages))
             tools = self._tools(convo, counts, config)
             await self.agent.run_model(model, chat, tools, MAX_DREAM_ROUNDS, config.dreams_timeout_seconds)

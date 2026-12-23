@@ -2,7 +2,7 @@
 
 import random
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import NamedTuple, Optional
 
 # Moods she drifts between on a normal day, with how likely each is.
 EVERYDAY_MOODS = {"chill": 4, "happy": 3, "bored": 2}
@@ -201,6 +201,39 @@ class Mood:
         self._special_until = now + timedelta(minutes=minutes)
 
 
+# How each kind of status reads. "custom" shows just the text.
+STATUS_KINDS = {
+    "custom": "",
+    "playing": "playing ",
+    "listening": "listening to ",
+    "watching": "watching ",
+    "competing": "competing in ",
+}
+# The colored dot next to her name.
+STATUS_DOTS = ("online", "idle", "dnd")
+# Discord's limit for a status.
+MAX_STATUS_LENGTH = 128
+
+
+class Status(NamedTuple):
+    """One Discord status, and the hours it can show (wrapping past midnight, e.g. 22 to 2)."""
+
+    text: str
+    start: int = 0
+    end: int = 24
+    kind: str = "custom"
+    dot: str = "online"
+
+    @property
+    def label(self) -> str:
+        """Return the status the way people see it.
+
+        Returns:
+            str: e.g. "playing Minecraft", or just the text of a custom status.
+        """
+        return STATUS_KINDS[self.kind] + self.text
+
+
 class StatusRotation:
     """Picks a Discord status for what she's "doing", changing every so often."""
 
@@ -212,8 +245,17 @@ class StatusRotation:
                 to make the randomness repeatable in tests.
         """
         self.rng = rng or random.Random()
-        self.text: Optional[str] = None
+        self.current: Optional[Status] = None
         self._until: Optional[datetime] = None
+
+    @property
+    def text(self) -> Optional[str]:
+        """Return her current status the way people see it.
+
+        Returns:
+            Optional[str]: e.g. "playing Minecraft", or None if she has no status.
+        """
+        return self.current.label if self.current else None
 
     def due(self, now: datetime) -> bool:
         """Check whether it's time to pick a new status.
@@ -229,7 +271,7 @@ class StatusRotation:
     def pick(
         self,
         now: datetime,
-        options: tuple[tuple[str, int, int], ...],
+        options: tuple[Status, ...],
         minutes_min: float,
         minutes_max: float,
     ) -> Optional[str]:
@@ -237,24 +279,34 @@ class StatusRotation:
 
         Args:
             now (datetime): The current local time.
-            options (tuple[tuple[str, int, int], ...]): (text, from hour, until hour)
-                for each status.
+            options (tuple[Status, ...]): The statuses to choose from.
             minutes_min (float): Shortest time to keep the new status.
             minutes_max (float): Longest time to keep the new status.
 
         Returns:
             Optional[str]: The new status, or None if none fits the hour.
         """
-        fitting = [text for text, start, end in options if _in_hours(now.hour, start, end)]
-        fresh = [text for text in fitting if text != self.text] or fitting
-        self.text = self.rng.choice(fresh) if fresh else None
+        fitting = [status for status in options if _in_hours(now.hour, status.start, status.end)]
+        fresh = [status for status in fitting if status.label != self.text] or fitting
+        self.set(self.rng.choice(fresh) if fresh else None, now, minutes_min, minutes_max)
+        return self.text
+
+    def set(self, status: Optional[Status], now: datetime, minutes_min: float, minutes_max: float) -> None:
+        """Show a status for a random time, after which a new one is picked.
+
+        Args:
+            status (Optional[Status]): The status, or None for no status.
+            now (datetime): The current local time.
+            minutes_min (float): Shortest time to keep it.
+            minutes_max (float): Longest time to keep it.
+        """
+        self.current = status
         low, high = sorted((minutes_min, minutes_max))
         self._until = now + timedelta(minutes=self.rng.uniform(low, high))
-        return self.text
 
     def clear(self) -> None:
         """Forget the current status so a new one is picked next time."""
-        self.text = None
+        self.current = None
         self._until = None
 
 

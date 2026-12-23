@@ -8,7 +8,6 @@ import pytest
 from google.genai import types
 
 from classes import gemini_backend
-from classes.config import parse_config
 from classes.gemini_backend import DEFAULT_MODEL, GeminiChat, GeminiClient
 
 
@@ -57,13 +56,6 @@ def run_act(messages, tools, **kwargs):
 
     asyncio.run(run())
     return session, used, seen
-
-
-def test_config_picks_gemini():
-    config = parse_config({"ai_backend": "Gemini Live", "gemini": {"model": "gemini-live-1"}})
-    assert config.ai_backend == "gemini" and config.backend_name == "Gemini Live"
-    assert config.model_name == "gemini-live-1"
-    assert parse_config({"ai_backend": "gemini"}).model_name is None
 
 
 def test_tool_calls_run_and_results_go_back():

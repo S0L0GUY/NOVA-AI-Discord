@@ -1,7 +1,7 @@
-"""The tools NOVA's model can call: talking, reacting, GIFs, memories, people and sleep.
+"""The tools NOVA's model can call: talking, reacting, GIFs, memories, people, voice, sleep and her status.
 
 Each group of tools is a small class; its public methods are the tools themselves
-(Gemini, LM Studio and Ollama read their names, type hints and docstrings).
+(Gemini gets their names, type hints and docstrings).
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import functools
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import discord
@@ -24,13 +24,15 @@ from classes.agent_helpers import (
     my_name_in,
     people_in,
     private_tag,
+    same_text,
     split_tags,
 )
 from classes.config import Config
 from classes.followups import FollowUps, parse_when
 from classes.memory import MemoryManager, MemoryType
+from classes.mood import MAX_STATUS_LENGTH, STATUS_DOTS, STATUS_KINDS, Status
 from classes.people import People
-from classes.presence import describe_channel, find_channel
+from classes.presence import describe_channel, find_channel, match_channels, shared_channels
 from classes.sleep import SleepState
 from classes.texting import add_typo, mentions_to_pings, search_gif, split_into_texts, text_like_a_teen
 from constants import DISCORD_MESSAGE_LIMIT
@@ -55,6 +57,7 @@ class ChatTools:
         actions: list[str],
         config: Config,
         history: list[dict],
+        can_save: bool = False,
     ):
         """Set up the tools for one response in one channel.
 
@@ -65,6 +68,7 @@ class ChatTools:
             actions (list[str]): Filled with "message", "reaction" or "gif" as she does things.
             config (Config): The current settings.
             history (list[dict]): The chat log shown to the model, for message numbers.
+            can_save (bool): Whether she has her memory tools this time, so she's reminded of them.
         """
         self.agent = agent
         self.channel = channel
@@ -72,6 +76,7 @@ class ChatTools:
         self.actions = actions
         self.config = config
         self.history = history
+        self.can_save = can_save
 
     async def send_message(self, content: str, reply_to: int = 0) -> str:
         """Post your message in the channel.
@@ -135,6 +140,11 @@ class ChatTools:
         if self.config.people_enabled:
             recent = people_in(self.history[-8:], my_name_in(self.channel))
             self.agent.people.talked_with(recent, datetime.now())
+        if self.can_save:
+            return (
+                "Sent. Don't send anything else. If there was anything new in the chat worth remembering "
+                "and you haven't saved it yet, save it now. Then you're done."
+            )
         return "Sent. You're done; don't send anything else."
 
     async def react(self, emoji: str, message_number: int = 0) -> str:
@@ -167,15 +177,8 @@ class ChatTools:
         Returns:
             str: Whether a GIF was sent, or why not.
         """
-        if "gif" in self.actions:
-            return "Not sent: you already sent a GIF."
         if self.agent.sleep.state == SleepState.ASLEEP:
             return "Not sent: you're asleep."
-        now = datetime.now()
-        recent = [t for t in self.agent.gif_times if now - t < timedelta(hours=1)]
-        self.agent.gif_times[:] = recent
-        if len(recent) >= self.config.gifs_max_per_hour:
-            return "Not sent: you've sent enough GIFs for now. Use words instead."
         try:
             url = await search_gif(search, os.environ["GIPHY_API_KEY"], self.config.gifs_rating, self.agent.rng)
         except Exception as error:
@@ -183,8 +186,8 @@ class ChatTools:
             return "Couldn't get a GIF right now."
         if url is None:
             return "No GIF found for that. Try other words, or skip it."
-        await self.channel.send(url)
-        self.agent.gif_times.append(now)
+        sent = await self.channel.send(url)
+        self.agent.sent_ids.add(sent.id)  # So it isn't mistaken for another copy of NOVA replying.
         self.actions.append("gif")
         log.info("NOVA sent a GIF (%s) in #%s", search, self.channel)
         return "Sent the GIF."
@@ -273,22 +276,32 @@ class MemoryTools:
             tools.append(self.delete_memory)
         return tools
 
-    def save_memory(self, content: str, memory_type: str, tags: str = "", importance: int = 1) -> str:
-        """Save a new memory.
+    def save_memory(self, content: str, memory_type: str = "short_term", tags: str = "", importance: int = 2) -> str:
+        """Save something to your memories. Use it often, without being asked, whenever you learn something new.
+
+        Good for plans, stories, opinions, running jokes, events and things people tell you. If you're not sure, save it.
 
         Args:
-            content (str): What to remember.
-            memory_type (str): quick_note, short_term or long_term.
+            content (str): What to remember, in one sentence that makes sense on its own, with the usernames of who it's about.
+            memory_type (str): quick_note (a few days), short_term (a week) or long_term (forever).
             tags (str): A comma-separated list.
             importance (int): 1 (low) to 5 (high).
 
         Returns:
             str: The new memory's ID, or why it wasn't saved.
         """
+        content = content.strip()
+        if not content:
+            return "Not saved: the memory was empty."
         try:
-            kind = MemoryType(memory_type)
+            kind = MemoryType(memory_type.strip().lower().replace(" ", "_").replace("-", "_"))
         except ValueError:
-            return "Not saved: memory_type must be quick_note, short_term or long_term."
+            kind = MemoryType.SHORT_TERM  # Better kept for a week than lost.
+        for old in self.memory.fetch_all_memories():
+            if can_see_memory(old, self.dm_with) and same_text(old["content"], content):
+                if kind == MemoryType.LONG_TERM and old["type"] != kind.value:
+                    self.memory.update_memory(old["id"], memory_type=kind)
+                return f"You already have that, as memory {old['id']}."
         memory_id = self.memory.store_memory(content, kind, self._tagged(split_tags(tags)), importance)
         log.info("NOVA saved memory %d (%s): %s", memory_id, kind.value, content)
         return f"Saved as memory {memory_id}."
@@ -531,6 +544,59 @@ class SleepTools:
         return f"Changed. {result}"
 
 
+class StatusTools:
+    """Setting her own Discord status."""
+
+    def __init__(self, agent: NovaAgent, config: Config):
+        """Set up the status tool.
+
+        Args:
+            agent (NovaAgent): NOVA, for her current status.
+            config (Config): The current settings.
+        """
+        self.agent = agent
+        self.config = config
+
+    def tools(self) -> list[Callable]:
+        """Return the status tool, if it's turned on in config.yaml.
+
+        Returns:
+            list[Callable]: The tool function, or [] if she can't set her own status.
+        """
+        return [self.set_status] if self.config.status_enabled and self.config.status_can_set_own else []
+
+    def set_status(self, text: str, kind: str = "custom", dot: str = "online") -> str:
+        """Change your Discord status, the line under your name that shows what you're up to.
+
+        Use it now and then, when what you're doing changes or you think of a funny one. It isn't a reply:
+        nobody gets a message about it. Everyone can see it, so never put anything private in it.
+
+        Args:
+            text (str): A few words. For any kind but custom, only the name, like "Minecraft".
+            kind (str): "custom" (just your text), "playing", "listening" (to), "watching" or "competing" (in).
+            dot (str): "online", "idle" (away) or "dnd" (busy).
+
+        Returns:
+            str: Whether it changed, or why not.
+        """
+        text = " ".join(text.split())
+        kind, dot = kind.strip().lower() or "custom", dot.strip().lower() or "online"
+        if self.agent.sleep.state == SleepState.ASLEEP:
+            return "Not changed: you're asleep."
+        if not text or len(text) > MAX_STATUS_LENGTH:
+            return f"Not changed: a status needs 1 to {MAX_STATUS_LENGTH} characters."
+        if kind not in STATUS_KINDS:
+            return f"Not changed: kind must be one of {', '.join(STATUS_KINDS)}."
+        if dot not in STATUS_DOTS:
+            return f"Not changed: dot must be one of {', '.join(STATUS_DOTS)}."
+        status = Status(text, kind=kind, dot=dot)
+        config = self.config
+        self.agent.status.set(status, datetime.now(), config.status_change_minutes_min, config.status_change_minutes_max)
+        self.agent.update_presence()
+        log.info("NOVA set her status: %s", status.label)
+        return f"Your status is now: {status.label}"
+
+
 class ChannelTools:
     """Seeing who's in a channel and who's online."""
 
@@ -559,6 +625,147 @@ class ChannelTools:
             names = ", ".join(c.name for c in [*guild.text_channels, *guild.voice_channels])
             return f"No channel called {channel_name!r}. Channels here: {names}"
         return describe_channel(target)
+
+
+class CallChannelTools:
+    """Looking at the server's channels during a voice chat.
+
+    What she sees may be said out loud, so she only gets channels that everyone
+    in the call is allowed to read.
+    """
+
+    def __init__(self, voice_channel: Any):
+        """Set up the tools for one call.
+
+        Args:
+            voice_channel (Any): The voice channel she's in.
+        """
+        self.voice_channel = voice_channel
+
+    async def read_channel(self, channel_name: str, messages: int = 25) -> str:
+        """Read the newest messages in a text channel.
+
+        Use it when someone in the call asks what's going on in a channel, or about something posted there.
+        Look again if they ask later, because there can be new messages.
+
+        Args:
+            channel_name (str): The channel's name, like "general".
+            messages (int): How many messages, up to 50.
+
+        Returns:
+            str: The messages, oldest first, or which channels you can read.
+        """
+        channel, problem = self._find(channel_name)
+        if channel is None:
+            return problem
+        limit = min(max(messages, 1), 50)
+        try:
+            async with asyncio.timeout(10):
+                found = [message async for message in channel.history(limit=limit)]
+        except (discord.HTTPException, asyncio.TimeoutError) as error:
+            log.warning("Couldn't read #%s during a call: %r", channel.name, error)
+            return f"Couldn't load #{channel.name} right now."
+        log.info("NOVA read #%s during a call (%d messages).", channel.name, len(found))
+        if not found:
+            return f"#{channel.name} is empty."
+        now = discord.utils.utcnow()
+        lines = [_spoken_line(message, now) for message in reversed(found)]
+        return "\n".join([f"Newest messages in #{channel.name}, oldest first:", *lines])
+
+    def check_channel(self, channel_name: str = "") -> str:
+        """See who's in a channel and who's online (not what they wrote). For a voice channel, see who's connected.
+
+        Args:
+            channel_name (str): The channel's name, like "general" or "Gaming VC". Leave empty for this call.
+
+        Returns:
+            str: Everyone in it, with their status and what they're doing.
+        """
+        if not channel_name.strip():
+            return describe_channel(self.voice_channel)
+        channel, problem = self._find(channel_name, voice=True)
+        return problem if channel is None else describe_channel(channel)
+
+    def _find(self, name: str, voice: bool = False) -> tuple[Any, str]:
+        """Find a channel that everyone in the call may read.
+
+        Channels somebody can't see are treated as if they don't exist, so she can't give them away.
+
+        Args:
+            name (str): What they called it.
+            voice (bool): Also look for voice and stage channels.
+
+        Returns:
+            tuple[Any, str]: The channel, or None and what to tell the model.
+        """
+        guild = self.voice_channel.guild
+        people = [member for member in self.voice_channel.members if not member.bot]
+        channels = list(guild.text_channels)
+        if voice:
+            channels += [*guild.voice_channels, *guild.stage_channels]
+        elif self.voice_channel not in channels:
+            channels.append(self.voice_channel)  # A voice channel has its own text chat.
+        channels = shared_channels(channels, [*people, guild.me]) if people else []
+        matches = match_channels(channels, name)
+        if len(matches) == 1:
+            return matches[0], ""
+        if matches:
+            return None, f"Which one do they mean? {', '.join(channel.name for channel in matches)}"
+        names = ", ".join(channel.name for channel in channels) or "none"
+        return None, f"There's no channel like {name!r} that everyone in the call can see. Channels you can look at: {names}"
+
+
+def _spoken_line(message: discord.Message, now: datetime) -> str:
+    """Turn a Discord message into one line for her to talk about.
+
+    Args:
+        message (discord.Message): The message.
+        now (datetime): The current time (with a time zone).
+
+    Returns:
+        str: The line, like "Sam (5 min ago): look at this [picture]".
+    """
+    minutes = int((now - message.created_at).total_seconds() // 60)
+    if minutes < 60:
+        ago = f"{max(minutes, 0)} min ago"
+    elif minutes < 48 * 60:
+        ago = f"{minutes // 60} h ago"
+    else:
+        ago = f"{minutes // (24 * 60)} days ago"
+    me = message.guild.me if message.guild else None
+    author = "You" if me is not None and message.author.id == me.id else message.author.display_name
+    parts = [" ".join(message.clean_content.split())[:400]]
+    for attachment in message.attachments:
+        parts.append("[picture]" if (attachment.content_type or "").startswith("image/") else f"[file: {attachment.filename}]")
+    parts += [f"[link preview: {embed.title[:100]}]" for embed in message.embeds if embed.title]
+    parts += [f"[sticker: {sticker.name}]" for sticker in message.stickers]
+    return f"{author} ({ago}): {' '.join(part for part in parts if part) or '[nothing readable]'}"
+
+
+class VoiceTools:
+    """Joining a voice chat when someone asks in a text channel."""
+
+    def __init__(self, voice_chats: Any, message: discord.Message):
+        """Set up the tool for one message.
+
+        Args:
+            voice_chats (Any): The ``VoiceChats`` she can join and leave.
+            message (discord.Message): The message she's answering.
+        """
+        self.voice_chats = voice_chats
+        self.message = message
+
+    async def join_voice(self) -> str:
+        """Join the voice channel of the person who wrote the newest message. Only when they ask you to get in voice.
+
+        Returns:
+            str: Whether you joined, or why not.
+        """
+        try:
+            name = await self.voice_chats.join(self.message.author, self.message.channel)
+        except Exception as error:
+            return f"Not joined: {error}"
+        return f"You're in {name} now and can talk with everyone there out loud."
 
 
 def counted(tool: Callable, label: str, counts: dict[str, int]) -> Callable:

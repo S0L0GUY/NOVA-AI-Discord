@@ -5,7 +5,8 @@ on in the Discord Developer Portal). Without them Discord only tells the bot abo
 a few members and everyone looks offline.
 """
 
-from typing import Any, Optional
+import difflib
+from typing import Any, Iterable, Optional
 
 import discord
 
@@ -157,6 +158,69 @@ def find_channel(guild: discord.Guild, name: str) -> Optional[Any]:
     wanted = name.strip().lstrip("#").lstrip("🔊").strip().lower()
     channels = [*guild.text_channels, *guild.voice_channels, *guild.stage_channels]
     return next((c for c in channels if c.name.lower() == wanted), None)
+
+
+def shared_channels(channels: Iterable[Any], people: list[Any]) -> list[Any]:
+    """Keep only the channels that every one of these people may read.
+
+    Args:
+        channels (Iterable[Any]): Server channels.
+        people (list[Any]): The members, for example everyone in a voice chat and NOVA.
+
+    Returns:
+        list[Any]: The channels they can all see, including older messages ([] if there are no people).
+    """
+    if not people:
+        return []
+
+    def readable(channel: Any, member: Any) -> bool:
+        """Check one person's permissions in one channel.
+
+        Args:
+            channel (Any): The channel.
+            member (Any): The person.
+
+        Returns:
+            bool: True if they can read it.
+        """
+        allowed = channel.permissions_for(member)
+        return allowed.view_channel and allowed.read_message_history
+
+    return [channel for channel in channels if all(readable(channel, member) for member in people)]
+
+
+def match_channels(channels: list[Any], name: str) -> list[Any]:
+    """Find channels by a name someone said out loud, so without the emojis, dashes and so on.
+
+    Args:
+        channels (list[Any]): The channels to look in.
+        name (str): What they called it, like "general" for "🎮-general".
+
+    Returns:
+        list[Any]: The best matches: exact ones, or else similar ones.
+    """
+
+    def plain(text: str) -> str:
+        """Keep only letters and digits.
+
+        Args:
+            text (str): A channel name.
+
+        Returns:
+            str: The name in lowercase, without anything else.
+        """
+        return "".join(char for char in text.lower() if char.isalnum())
+
+    wanted = plain(name)
+    if not wanted:
+        return []
+    names = [(plain(channel.name), channel) for channel in channels]
+    exact = [channel for known, channel in names if known == wanted]
+    partly = [channel for known, channel in names if known and (wanted in known or known in wanted)]
+    if exact or partly:
+        return exact or partly
+    close = difflib.get_close_matches(wanted, [known for known, _ in names], n=3, cutoff=0.7)
+    return [channel for known, channel in names if known in close]
 
 
 def describe_channel(channel: Any, limit: int = 50) -> str:

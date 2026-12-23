@@ -1,9 +1,10 @@
 # NOVA-AI-Discord
-A Simplistic version of NOVA-AI that runs in Discord, powered by Google's Gemini Live API. It can also run on your own computer with LM Studio or Ollama.
+A Simplistic version of NOVA-AI that runs in Discord, powered by Google's Gemini Live API.
 
 ## **What NOVA does**
 
 * **Chats like a person.** She reads the channel, decides whether to answer, and types at a human speed. She always answers pings, replies, DMs and her name. She can also react with emoji and send GIFs.
+* **Talks in voice chats.** She listens to everyone, knows who said what, and answers out loud. See [Voice chats](#voice-chats).
 * **Remembers things.** She saves memories and notes about people. Notes last 3 days, short-term memories 7 days, and long-term ones until they're deleted. What she learns in a DM stays in DMs with that person.
 * **Has a life.** She has a bedtime, moods, energy and a changing Discord status. At night she "dreams": she goes over the day's chats and tidies her memories.
 * **Follows up.** If someone mentions a test or a trip, she asks later how it went.
@@ -37,6 +38,31 @@ The other settings in `.env.example` are for the web dashboard and Docker, expla
 ```bash
 python bot.py
 ```
+
+## **Voice chats**
+
+Get in a voice channel and type `!join`, or ask her in a text channel to get in voice. `!leave` or asking her out loud makes her go. She also leaves when she's been alone for a minute, or when she falls asleep.
+
+* **It needs** the packages in `requirements.txt` and a `GEMINI_API_KEY`. In Discord, she needs the **Connect** and **Speak** permissions, and **Send Messages** in the voice channel.
+* **With several people:** Discord sends her each person's voice separately. If people talk over each other, she hears them one after the other, each with their name. She answers once everyone has been quiet for a moment.
+* **She decides when to speak.** She hears everything, and each time she chooses whether to answer by using a tool called `respond`. If she doesn't use it, nobody hears her. If she forgets it while answering someone who said her name, or the only other person in the call, she's heard anyway. Turn this off with `decides_when_to_speak: false`, and everything she comes up with is said out loud.
+* **Interrupting her** works by talking for about half a second. A short "mhm" or a laugh doesn't stop her.
+* **Ask her about a text channel**, like "what are they saying in general?". She reads the newest messages (up to 50) and tells you. She only looks in channels that everyone in the call can see, and she can't see pictures there.
+* **She can use** her memories and notes about people, and save new ones. What was said in a call isn't saved as text. Only her own lines are in the log.
+* **Settings** are under `voice` in `config.yaml`: how she sounds, how long she waits before answering, and turning voice off. Changes apply the next time she joins.
+
+**Tell people she's listening.** When she joins, she posts in the voice channel's chat that she's a bot and that what's said goes to Google. If she can't post that, she doesn't join. Many places require everyone's permission to record or pass on a conversation. The rules under [Privacy, cost and rules](#privacy-cost-and-rules) count for voice too, including the age limit.
+
+If something doesn't work, look in the log (`logs/nova_bot.log`):
+
+| What happens | What to check |
+| --- | --- |
+| "voice isn't installed" | Run `pip install -U -r requirements.txt` and restart her. |
+| She's in the call but nobody can hear her, or she can't hear anyone | Run `pip show davey`. It has to be older than 0.2, because discord.py 2.7.1 can't encrypt voice with newer versions. |
+| "Voice lost its connection to Gemini" | The same causes as under [If she doesn't answer](#if-she-doesnt-answer). |
+| She answers too early or too late | Change `pause_seconds`. |
+| She doesn't answer | Say "Nova". The log says "NOVA kept this to herself" when she had an answer but didn't choose to say it. |
+| She talks too much or too little | Change "When to talk" in `VOICE_INSTRUCTIONS` in `constants.py`. |
 
 ## **Running in Docker (also on a server without a screen)**
 
@@ -80,10 +106,6 @@ Don't forward the port on your router: the dashboard uses plain HTTP, so the pas
 
 Git doesn't carry over her private files. After cloning the repository on the server, stop NOVA on the old computer and copy these into the new folder: `.env`, `data/`, `json/` and `images/`. Set `TZ` in `.env` to your own time zone, so she sleeps when you do.
 
-### **LM Studio or Ollama with Docker**
-
-`localhost` in `config.yaml` still means the computer Docker runs on. On Linux, Ollama or LM Studio also has to accept connections from other addresses (`OLLAMA_HOST=0.0.0.0`, or "Serve on Local Network" in LM Studio). If the AI runs on a different computer than NOVA, use that computer's IP address.
-
 ## **The dashboard**
 
 It shows whether NOVA is awake, her mood, what she's said, her servers, sleep schedule, follow-ups and notes about people. On the Memories page you can add, edit and delete her memories; deleted ones are kept in `data/memories_archive.db`. Everything else is read-only.
@@ -94,29 +116,23 @@ It shows whether NOVA is awake, her mood, what she's said, her servers, sleep sc
 | Web app, without Docker | Run `python webapp.py` next to the bot and open the same address. |
 | Desktop window | Opens with `python bot.py`. Turn it off with `open_dashboard: false` in `config.yaml`, for example on a computer without a screen. |
 
-## **Choosing the AI**
+## **Gemini Live**
 
-Set `ai_backend` in `config.yaml`. Changes apply on the next message; only changes to `.env` need a restart.
-
-| `ai_backend` | Runs on | Settings |
-| --- | --- | --- |
-| `"gemini"` (current) | Google's servers | `gemini: model`, plus `GEMINI_API_KEY` in `.env` |
-| `"lm_studio"` | Your computer | `lm_studio: host` and `model` |
-| `"ollama"` | Your computer | `ollama: host`, `model` and `context_length` |
+NOVA's AI runs on Google's servers. Choose the model with `gemini: model` in `config.yaml`; changes apply on the next message. The key is `GEMINI_API_KEY` in `.env`, and changing it needs a restart.
 
 ### **How Gemini Live is used**
 
-* NOVA is still text only. She doesn't join voice channels.
-* Live models can only answer with audio. NOVA's messages come from her `send_message` tool as normal text, and the audio is thrown away. If she forgets the tool, the transcript of what she said is used instead (see `send_plain_text_replies`).
+* In voice chats, she listens and talks through one Live session per call. The rest of this list is about text.
+* Live models can only answer with audio. In text channels, NOVA's messages come from her `send_message` tool as normal text, and the audio is thrown away. If she forgets the tool, the transcript of what she said is used instead (see `send_plain_text_replies`).
 * Each reply opens its own Live session, so nothing carries over between channels or DMs.
 * She can see PNG and JPEG images. Other types, like GIF and WebP, are skipped.
 * The model has to be a conversational Live model, like `gemini-4-live` (the default) or `gemini-live-1`.
 
 ### **Privacy, cost and rules**
 
-* The chats, DMs, memories, people notes and images NOVA reads are sent to Google. On the free tier, Google may use them to improve its products. On the paid tier it doesn't.
+* The chats, DMs, memories, people notes and images NOVA reads are sent to Google. While she's in a voice chat, so is everything people say there. On the free tier, Google may use them to improve its products. On the paid tier it doesn't.
 * The free tier has usage limits. See [Gemini API pricing](https://aistudio.google.com/docs/pricing).
-* Google's [terms](https://ai.google.dev/gemini-api/terms) require API users to be 18 or older, and don't allow the API in apps that people under 18 are likely to use. For those servers, use LM Studio or Ollama.
+* Google's [terms](https://ai.google.dev/gemini-api/terms) require API users to be 18 or older, and don't allow the API in apps that people under 18 are likely to use.
 
 ### **If she doesn't answer**
 
@@ -124,7 +140,7 @@ Look in `logs/nova_bot_errors.log`:
 
 * `GEMINI_API_KEY is not set in .env`: add the key and restart the bot.
 * `APIError` with 1007 or 1008: usually a wrong model name or API key.
-* `APIError` with 429 or 1011 that mentions quota: you've hit the usage limit. Wait, or switch `ai_backend`.
+* `APIError` with 429 or 1011 that mentions quota: you've hit the usage limit. Wait until it resets.
 
 ## **Where things are kept**
 
@@ -188,7 +204,11 @@ The tests don't need Discord, an AI or any keys. The code checks are described i
 | --- | --- |
 | `bot.py` | Connects to Discord and passes messages to NOVA |
 | `classes/ai_agent.py`, `classes/agent_tools.py` | Decide when and how she responds, and the tools she uses |
-| `classes/gemini_backend.py`, `classes/ollama_backend.py` | Connect to Gemini Live and Ollama (LM Studio uses its own package) |
+| `classes/gemini_backend.py` | Connects to Gemini Live |
+| `classes/tool_calls.py` | Describes her tools to the model and runs its calls with the right types |
+| `classes/voice.py` | Voice chats: joining, leaving, and the conversation with Gemini Live |
+| `classes/voice_attention.py` | Noticing her name in a call |
+| `classes/voice_turns.py`, `classes/voice_audio.py` | Whose turn it is to be heard, and the sound to and from Discord |
 | `webapp.py`, `web/` | The web dashboard: the server, and the page in the browser |
 | `dashboard.py` | The desktop dashboard |
 | `classes/dashboard_data.py` | Reads NOVA's files for both dashboards |

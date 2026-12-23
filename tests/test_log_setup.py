@@ -16,14 +16,14 @@ def test_logs_go_to_the_right_files(tmp_path, monkeypatch):
         log.debug("hidden detail")
         log.info("NOVA sent a message")
         log.warning("something odd")
-        logging.getLogger("lmstudio").warning("Received unhandled message {} for already closed channel")
+        logging.getLogger("discord").warning("davey is not installed, voice will NOT be supported")
         log_setup.set_log_level("DEBUG")
         log.debug("now visible")
         for handler in logging.getLogger().handlers:
             handler.flush()
         main, errors = main_log.read_text(encoding="utf-8"), error_log.read_text(encoding="utf-8")
         assert "NOVA sent a message" in main and "something odd" in main and "now visible" in main
-        assert "hidden detail" not in main and "already closed channel" not in main
+        assert "hidden detail" not in main and "voice will NOT" not in main
         assert "something odd" in errors and "NOVA sent a message" not in errors
     finally:
         for handler in list(logging.getLogger().handlers):

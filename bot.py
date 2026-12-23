@@ -18,6 +18,7 @@ from classes.config import ConfigFile
 from classes.log_setup import log_task_errors, set_log_level, setup_logging
 from classes.memory import MemoryManager
 from classes.message_history import LocalServerManager
+from classes.mood import Status
 from constants import (
     COMMAND_PREFIX,
     CONFIG_PATH,
@@ -27,6 +28,13 @@ from constants import (
     PROJECT_DIR,
     SERVER_STORE_PATH,
 )
+
+try:
+    from classes.voice import VoiceChats, VoiceError
+except ImportError as import_error:  # NOVA still works in text without the voice packages.
+    VOICE_MISSING: ImportError | None = import_error
+else:
+    VOICE_MISSING = None
 
 load_dotenv(PROJECT_DIR / ".env")
 
@@ -71,6 +79,48 @@ async def read_messages(ctx: commands.Context, limit: int = 10) -> None:
         log.info("[%s] %s: %s", message.created_at, message.author, message.content)
 
     await ctx.send(f"Printed the last {limit} messages to the console.")
+
+
+@bot.command()  # type: ignore[arg-type]
+@commands.guild_only()
+async def join(ctx: commands.Context) -> None:
+    """Have NOVA join your voice channel (the "!join" command).
+
+    Args:
+        ctx (commands.Context): Where the command was used.
+    """
+    if voice_chats is None:
+        await ctx.send("voice isn't installed, run `pip install -U -r requirements.txt` and restart me")
+        return
+    try:
+        await voice_chats.join(ctx.author, ctx.channel)
+    except VoiceError as error:
+        await ctx.send(str(error))
+
+
+@bot.command()  # type: ignore[arg-type]
+@commands.guild_only()
+async def leave(ctx: commands.Context) -> None:
+    """Have NOVA leave the voice channel she's in (the "!leave" command).
+
+    Args:
+        ctx (commands.Context): Where the command was used.
+    """
+    if voice_chats is None or not await voice_chats.leave(ctx.guild):
+        await ctx.send("im not in a voice channel")
+
+
+@bot.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
+    """Let NOVA notice people joining and leaving the voice chat she's in.
+
+    Args:
+        member (discord.Member): Who moved, or changed something like their mute.
+        before (discord.VoiceState): Where they were.
+        after (discord.VoiceState): Where they are now.
+    """
+    if voice_chats is not None:
+        voice_chats.on_voice_state(member, before, after)
 
 
 async def save_images(message: discord.Message) -> list[dict]:
@@ -177,18 +227,25 @@ def get_channel_history(channel) -> list[dict]:
     return local_server_manager.get_server_copy().get(server, {}).get(name, [])
 
 
-async def set_status(asleep: bool, status: str | None = None) -> None:
+async def set_status(asleep: bool, status: Status | None = None) -> None:
     """Show NOVA as idle and sleeping at night, otherwise online with her current status.
 
     Args:
         asleep (bool): Whether she's asleep.
-        status (str | None): Her status text, or None for no status.
+        status (Status | None): Her current status, or None for no status.
     """
     if asleep:
         await bot.change_presence(status=discord.Status.idle, activity=discord.CustomActivity(name="💤 sleeping"))
-    else:
-        activity = discord.CustomActivity(name=status) if status else None
-        await bot.change_presence(status=discord.Status.online, activity=activity)
+        return
+    if status is None:
+        await bot.change_presence(status=discord.Status.online, activity=None)
+        return
+    activity: discord.BaseActivity
+    if status.kind == "custom":
+        activity = discord.CustomActivity(name=status.text)
+    else:  # Discord writes the "Playing" or "Listening to" part itself.
+        activity = discord.Activity(type=discord.ActivityType[status.kind], name=status.text)
+    await bot.change_presence(status=discord.Status[status.dot], activity=activity)
 
 
 def get_conversations() -> list[dict]:
@@ -265,6 +322,12 @@ agent = NovaAgent(
     get_conversations=get_conversations,
     resolve_channel=resolve_channel,
 )
+if VOICE_MISSING is None:
+    voice_chats: VoiceChats | None = VoiceChats(agent)
+    agent.voice_chats = voice_chats
+else:
+    voice_chats = None
+    log.warning("NOVA can't join voice chats (%s). Run: pip install -U -r requirements.txt", VOICE_MISSING)
 
 
 def is_ping(message: discord.Message) -> bool:
@@ -482,7 +545,11 @@ async def main() -> None:
     try:
         # Connect to the AI first, then run the bot; both shut down cleanly.
         async with agent, bot:
-            await bot.start(token)
+            try:
+                await bot.start(token)
+            finally:
+                if voice_chats is not None:
+                    await voice_chats.close()
     finally:
         if dashboard is not None and dashboard.poll() is None:
             dashboard.terminate()  # The dashboard closes when the bot stops.

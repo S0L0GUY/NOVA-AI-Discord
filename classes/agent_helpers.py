@@ -15,9 +15,9 @@ log = logging.getLogger(__name__)
 # A channel NOVA can talk in: a server text channel or a DM.
 ChatChannel = Union[discord.TextChannel, discord.DMChannel]
 
-# Markers LM Studio / thinking models put around the model's reasoning.
-_REASONING_END = re.compile(r"__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[0-9a-fA-F]+__|</think>")
-_REASONING_START = re.compile(r"__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_START_[0-9a-fA-F]+__|<think>")
+# Markers thinking models put around the model's reasoning.
+_REASONING_END = re.compile(r"</think>")
+_REASONING_START = re.compile(r"<think>")
 # Plain text that starts like this is the model thinking out loud, not a reply.
 _THINKING_OPENERS = (
     "i'll ",
@@ -48,6 +48,10 @@ def utc_now() -> datetime:
         datetime: The time now in UTC, timezone-naive, matching the server store's times.
     """
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# The model saying that it used its memory tools, like "Saved that to my memories."
+_SAVING_TALK = re.compile(r"\b(sav|add|updat|stor)(ed|ing)\b.*\bmemor(y|ies)\b")
 
 
 def final_answer(text: str) -> str:
@@ -87,6 +91,8 @@ def looks_like_reply(answer: str) -> bool:
         return False
     if _LOG_LINE.match(answer):
         return False  # The model wrote a chat log line (often pretending to be someone else).
+    if _SAVING_TALK.search(lowered):
+        return False  # Talking about her memory tools, not to the chat.
     return not lowered.startswith(_THINKING_OPENERS)
 
 
@@ -102,6 +108,19 @@ def _normalize(text: str) -> str:
     """
     text = re.sub(r"['’]", "", text.lower())  # "she's" and "shes" match.
     return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+def same_text(first: str, second: str) -> bool:
+    """Check whether two texts are the same apart from capitals, punctuation and spacing.
+
+    Args:
+        first (str): One text.
+        second (str): The other text.
+
+    Returns:
+        bool: True if they say the same thing word for word.
+    """
+    return _normalize(first) == _normalize(second)
 
 
 def is_repeat(text: str, earlier: Iterable[str]) -> bool:

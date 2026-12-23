@@ -3,7 +3,7 @@
 import random
 from datetime import datetime, timedelta
 
-from classes.mood import Mood, StatusRotation
+from classes.mood import Mood, Status, StatusRotation
 
 NOON = datetime(2026, 11, 30, 12, 0)
 
@@ -38,7 +38,7 @@ def test_energy_is_in_range_all_day():
 
 def test_status_picks_fitting_options_and_waits():
     status = StatusRotation(random.Random(3))
-    options = (("gaming", 18, 2), ("at school", 8, 15))
+    options = (Status("gaming", 18, 2), Status("at school", 8, 15))
     assert status.due(NOON)
     assert status.pick(NOON, options, 60, 120) == "at school"
     assert not status.due(NOON + timedelta(minutes=30))

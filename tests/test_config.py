@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from classes.config import Config, ConfigFile, parse_config
+from classes.mood import Status
 
 
 def test_the_real_config_file_loads():
@@ -24,9 +25,17 @@ def test_text_booleans_are_read_properly():
     assert parse_config({"mood": {"enabled": "yes"}}).mood_enabled is True
 
 
-def test_empty_lm_studio_values_mean_automatic():
-    config = parse_config({"lm_studio": {"host": "", "model": "  "}})
-    assert config.lm_studio_host is None and config.lm_studio_model is None
+def test_statuses_are_read():
+    options = ["brb", {"text": "Minecraft", "type": "playing", "hours": "14-24", "dot": "dnd"}]
+    config = parse_config({"status": {"can_set_own": False, "options": options}})
+    assert config.status_can_set_own is False
+    assert config.status_options == (Status("brb"), Status("Minecraft", 14, 24, "playing", "dnd"))
+
+
+def test_gemini_model_is_read_and_empty_means_automatic():
+    assert parse_config({"gemini": {"model": "gemini-live-1"}}).gemini_model == "gemini-live-1"
+    assert parse_config({"gemini": {"model": "  "}}).gemini_model is None
+    assert parse_config({}).gemini_model is None
 
 
 @pytest.mark.parametrize(
@@ -36,6 +45,9 @@ def test_empty_lm_studio_values_mean_automatic():
         {"sleep": "yes"},
         {"system_prompt": "   "},
         {"mood": {"enabled": "maybe"}},
+        {"status": {"options": [{"text": "Minecraft", "type": "gaming"}]}},
+        {"status": {"options": [{"text": "brb", "dot": "purple"}]}},
+        {"status": {"options": ["a" * 129]}},
     ],
 )
 def test_bad_values_are_explained(data):

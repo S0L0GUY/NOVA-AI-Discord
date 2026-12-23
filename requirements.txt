@@ -1,5 +1,7 @@
-lmstudio
-discord.py
+discord.py[voice]
+# discord.py 2.7.1 can't encrypt voice with davey 0.2, so nobody would hear NOVA.
+davey<0.2
+discord-ext-voice-recv
 python-dotenv
 pyyaml
 customtkinter

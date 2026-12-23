@@ -16,9 +16,6 @@ services:
       - ./json:/app/json
       - ./logs:/app/logs
       - ./images:/app/images
-    # Lets NOVA reach LM Studio or Ollama on the computer Docker runs on.
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     logging: &logging
       driver: json-file

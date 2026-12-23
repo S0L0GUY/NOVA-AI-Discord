@@ -9,7 +9,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 import webapp
-from classes import config, dashboard_data
+from classes import dashboard_data
 from classes.memory import MemoryManager, MemoryType
 
 CHANGE = {"X-Requested-With": "nova"}
@@ -147,12 +147,3 @@ def test_refuses_to_open_to_the_network_without_a_password(monkeypatch, in_docke
     monkeypatch.setattr(webapp.web, "run_app", lambda *args, **kwargs: pytest.fail("It started."))
     with pytest.raises(SystemExit):
         webapp.main()
-
-
-def test_localhost_means_the_host_computer_in_docker(monkeypatch):
-    data = {"ollama": {"host": "http://localhost:11434"}, "lm_studio": {"host": "192.168.0.77:1234"}}
-    assert config.parse_config(data).ollama_host == "http://localhost:11434"
-    monkeypatch.setattr(config, "IN_DOCKER", True)
-    assert config.parse_config(data).ollama_host == "http://host.docker.internal:11434"
-    assert config.parse_config(data).lm_studio_host == "192.168.0.77:1234"
-    assert config.parse_config({}).lm_studio_host == "host.docker.internal:1234"

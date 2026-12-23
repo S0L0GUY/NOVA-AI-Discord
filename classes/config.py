@@ -1,30 +1,29 @@
 """Loads config.yaml and reloads it automatically when the file changes."""
 
 import logging
-import re
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
 
+from classes.mood import MAX_STATUS_LENGTH, STATUS_DOTS, STATUS_KINDS, Status
 from classes.sleep import DAYS, parse_clock
-from constants import IN_DOCKER
 
 log = logging.getLogger(__name__)
 
 # Friday and Saturday nights: midnight to 9am. Other nights: midnight to 6am.
 DEFAULT_SLEEP_SCHEDULE = tuple((day, "00:00", "09:00" if day in ("friday", "saturday") else "06:00") for day in DAYS)
 
-# (status, from hour, until hour). Hours wrap past midnight, e.g. 22 to 2.
+# Used when config.yaml has no status options.
 DEFAULT_STATUSES = (
-    ("☕ waking up", 6, 10),
-    ("🎧 listening to music", 0, 24),
-    ("📚 doing homework 😩", 13, 19),
-    ("🍜 getting food", 11, 14),
-    ("🎮 playing minecraft", 14, 24),
-    ("📺 watching youtube", 18, 24),
-    ("🥱 so tired", 22, 2),
+    Status("☕ waking up", 6, 10),
+    Status("music", kind="listening"),
+    Status("📚 doing homework 😩", 13, 19),
+    Status("🍜 getting food", 11, 14),
+    Status("Minecraft", 14, 24, "playing"),
+    Status("YouTube", 18, 24, "watching"),
+    Status("🥱 so tired", 22, 2, dot="idle"),
 )
 
 # config.yaml sections whose settings are named <prefix><setting> in Config.
@@ -39,6 +38,7 @@ SECTIONS = {
     "follow_ups": "follow_ups_",
     "gifs": "gifs_",
     "channel_members": "channel_members_",
+    "voice": "voice_",
 }
 
 
@@ -46,17 +46,11 @@ SECTIONS = {
 class Config:  # pylint: disable=too-many-instance-attributes  # One field per setting in config.yaml.
     """Settings from config.yaml. Missing settings use these defaults."""
 
-    ai_backend: str = "lm_studio"  # "gemini", "lm_studio" or "ollama"
-    gemini_model: Optional[str] = None
-    lm_studio_host: Optional[str] = None
-    lm_studio_model: Optional[str] = None
-    ollama_host: Optional[str] = None
-    ollama_model: Optional[str] = None
-    ollama_context_length: int = 8192
+    gemini_model: Optional[str] = None  # None: the default in gemini_backend.py.
     system_prompt: str = "You are NOVA, a member of this Discord server."
     about_me: str = ""
     history_length: int = 30
-    memories_in_prompt: int = 20
+    memories_in_prompt: int = 40
     messages_per_channel: int = 100
     max_images: int = 3
     open_dashboard: bool = True
@@ -89,7 +83,8 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
     status_enabled: bool = True
     status_change_minutes_min: float = 45.0
     status_change_minutes_max: float = 150.0
-    status_options: tuple[tuple[str, int, int], ...] = DEFAULT_STATUSES
+    status_can_set_own: bool = True
+    status_options: tuple[Status, ...] = DEFAULT_STATUSES
     texting_split_messages: bool = True
     texting_split_chance: float = 0.3
     texting_typo_chance: float = 0.04
@@ -106,9 +101,14 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
     follow_ups_max_per_day: int = 3
     gifs_enabled: bool = True
     gifs_rating: str = "pg-13"
-    gifs_max_per_hour: int = 3
     channel_members_enabled: bool = True
     channel_members_in_prompt: int = 15
+    voice_enabled: bool = True
+    voice_name: str = "Leda"
+    voice_model: str = ""  # Empty: the same as gemini_model.
+    voice_pause_seconds: float = 0.8
+    voice_decides_when_to_speak: bool = True
+    voice_leave_after_minutes: float = 1.0
 
     def sleep_times(self) -> dict:
         """Return the sleep schedule with real clock times.
@@ -117,39 +117,6 @@ class Config:  # pylint: disable=too-many-instance-attributes  # One field per s
             dict: Day names mapped to (bedtime, wake-up time) as ``datetime.time`` values.
         """
         return {day: (parse_clock(bed), parse_clock(wake)) for day, bed, wake in self.sleep_schedule}
-
-    @property
-    def backend_name(self) -> str:
-        """Return the name of the AI app NOVA uses, for messages.
-
-        Returns:
-            str: "Gemini Live", "LM Studio" or "Ollama".
-        """
-        return {"gemini": "Gemini Live", "ollama": "Ollama"}.get(self.ai_backend, "LM Studio")
-
-    @property
-    def backend_target(self) -> tuple:
-        """Return what NOVA connects to, so she can reconnect when it changes.
-
-        Returns:
-            tuple: The backend and its connection settings, e.g. ("lm_studio", host).
-        """
-        if self.ai_backend == "gemini":
-            return ("gemini",)
-        if self.ai_backend == "ollama":
-            return ("ollama", self.ollama_host, self.ollama_context_length)
-        return ("lm_studio", self.lm_studio_host)
-
-    @property
-    def model_name(self) -> Optional[str]:
-        """Return the model chosen in config.yaml for the current backend.
-
-        Returns:
-            Optional[str]: The model name, or None to pick one automatically.
-        """
-        if self.ai_backend == "gemini":
-            return self.gemini_model
-        return self.ollama_model if self.ai_backend == "ollama" else self.lm_studio_model
 
 
 def parse_config(data: dict) -> Config:
@@ -170,27 +137,9 @@ def parse_config(data: dict) -> Config:
         raise ValueError("config.yaml should contain settings like 'key: value'")
 
     gemini = data.get("gemini") or {}
-    lm_studio = data.get("lm_studio") or {}
-    ollama = data.get("ollama") or {}
     data = _flatten_sections(data)
-    backend = str(data.get("ai_backend") or "lm_studio").strip().lower().replace(" ", "_").replace("-", "_")
-    if backend in ("lmstudio", "lms"):
-        backend = "lm_studio"
-    if backend in ("gemini_live", "google"):
-        backend = "gemini"
-    if backend not in ("gemini", "lm_studio", "ollama"):
-        raise ValueError(f'\'ai_backend\' in config.yaml should be "gemini", "lm_studio" or "ollama", got {backend!r}')
-    values: dict[str, Any] = {
-        "ai_backend": backend,
-        # Empty strings mean "automatic".
-        "gemini_model": str(gemini.get("model") or "").strip() or None,
-        "lm_studio_host": _reachable_host(lm_studio.get("host"), 1234),
-        "lm_studio_model": str(lm_studio.get("model") or "").strip() or None,
-        "ollama_host": _reachable_host(ollama.get("host"), 11434),
-        "ollama_model": str(ollama.get("model") or "").strip() or None,
-    }
-    if ollama.get("context_length") not in (None, ""):
-        values["ollama_context_length"] = _coerce("ollama: context_length", 8192, ollama["context_length"])
+    # An empty string means "automatic".
+    values: dict[str, Any] = {"gemini_model": str(gemini.get("model") or "").strip() or None}
     if "sleep_schedule" in data:
         values["sleep_schedule"] = _parse_sleep_schedule(data["sleep_schedule"])
     if "status_options" in data:
@@ -204,25 +153,6 @@ def parse_config(data: dict) -> Config:
     if not str(values.get("system_prompt", defaults.system_prompt)).strip():
         raise ValueError("'system_prompt' in config.yaml is empty")
     return Config(**values)
-
-
-def _reachable_host(value: Any, port: int) -> Optional[str]:
-    """Read an AI app's address, so that it also works from inside Docker.
-
-    In a container, "localhost" is the container itself. The computer it runs on
-    is called host.docker.internal there.
-
-    Args:
-        value (Any): The "host" setting from config.yaml.
-        port (int): The app's usual port, for when the setting is empty.
-
-    Returns:
-        Optional[str]: The address, or None to find the app automatically.
-    """
-    host = str(value or "").strip()
-    if not IN_DOCKER:
-        return host or None
-    return re.sub(r"^(https?://)?(localhost|127\.0\.0\.1)(?=[:/]|$)", r"\1host.docker.internal", host or f"localhost:{port}")
 
 
 def _flatten_sections(data: dict) -> dict:
@@ -328,17 +258,38 @@ def _parse_sleep_schedule(schedule) -> tuple[tuple[str, str, str], ...]:
     return tuple(nights)
 
 
-def _parse_statuses(options) -> tuple[tuple[str, int, int], ...]:
-    """Check the status list, e.g. ``[{"text": "🎮 playing minecraft", "hours": "14-24"}]``.
+def _parse_choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
+    """Check a status setting that has to be one of a few words.
 
     Args:
-        options (list): Statuses, each a text or a dict with "text" and optional "hours".
+        name (str): The setting's name, for the error message.
+        value (Any): The value from config.yaml.
+        choices (tuple[str, ...]): The words it can be.
 
     Returns:
-        tuple[tuple[str, int, int], ...]: (text, from hour, until hour) for each status.
+        str: The word, in lowercase.
 
     Raises:
-        ValueError: If a status has no text or its hours can't be understood.
+        ValueError: If it isn't one of the choices.
+    """
+    word = str(value).strip().lower()
+    if word not in choices:
+        raise ValueError(f"a status {name} should be one of {', '.join(choices)}, got {value!r}")
+    return word
+
+
+def _parse_statuses(options) -> tuple[Status, ...]:
+    """Check the status list, e.g. ``[{"text": "Minecraft", "type": "playing", "hours": "14-24"}]``.
+
+    Args:
+        options (list): Statuses, each a text or a dict with "text" and optional
+            "type", "hours" and "dot".
+
+    Returns:
+        tuple[Status, ...]: The statuses.
+
+    Raises:
+        ValueError: If a status has no text or one of its settings can't be understood.
     """
     if not options:
         return ()
@@ -359,7 +310,12 @@ def _parse_statuses(options) -> tuple[tuple[str, int, int], ...]:
                 raise ValueError(f'status hours should look like "14-23", got {hours!r}') from None
             if not (0 <= start <= 24 and 0 <= end <= 24):
                 raise ValueError(f"status hours should be between 0 and 24, got {hours!r}")
-        parsed.append((str(option["text"]).strip(), start % 24 if start != 24 else 0, end))
+        text = str(option["text"]).strip()
+        if len(text) > MAX_STATUS_LENGTH:
+            raise ValueError(f"a status can be at most {MAX_STATUS_LENGTH} characters, got {text!r}")
+        kind = _parse_choice("type", option.get("type") or "custom", tuple(STATUS_KINDS))
+        dot = _parse_choice("dot", option.get("dot") or "online", STATUS_DOTS)
+        parsed.append(Status(text, start % 24, end, kind, dot))
     return tuple(parsed)
 
 

@@ -23,7 +23,7 @@ CONSOLE_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 # Libraries that are too chatty below WARNING.
-_NOISY = ("discord", "websockets", "httpx", "httpcore", "aiohttp", "asyncio", "PIL", "google_genai")
+_NOISY = ("discord", "discord.ext.voice_recv", "websockets", "httpx", "httpcore", "aiohttp", "asyncio", "PIL", "google_genai")
 
 log = logging.getLogger(__name__)
 
@@ -32,10 +32,8 @@ _LEVELLED: list[logging.Handler] = []
 
 
 # Harmless warnings that would only clutter the logs:
-# - LM Studio's "for already closed channel": the rest of a reply NOVA stopped
-#   waiting for, one line per word, arriving just before the connection closes.
-# - discord.py's "voice will NOT be supported": NOVA doesn't use voice.
-HIDDEN_PHRASES = ("for already closed channel", "voice will NOT be supported")
+# - discord.py's "voice will NOT be supported": bot.py explains it better.
+HIDDEN_PHRASES = ("voice will NOT be supported",)
 
 
 class HideNoise(logging.Filter):
@@ -127,7 +125,6 @@ def _quiet_libraries(chosen: int) -> None:
     """
     for name in _NOISY:
         logging.getLogger(name).setLevel(max(chosen, logging.INFO if name == "discord" else logging.WARNING))
-    logging.getLogger("lmstudio").setLevel(max(chosen, logging.INFO))
 
 
 def _log_uncaught(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:

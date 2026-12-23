@@ -557,7 +557,7 @@ class Overview(Page):
         self.tiles["status"].show(short(discord_status, 24), "Changes every hour or two", dim(TEXT))
         self._show_activity(status, dim)
         model = status.get("model") or "Not connected"
-        sub = (status.get("lm_studio") or "") + ("  ·  Sees images" if status.get("can_see_images") else "")
+        sub = (status.get("connection") or "") + ("  ·  Sees images" if status.get("can_see_images") else "")
         self.tiles["model"].show(short(model.split("/")[-1], 22), sub, dim(TEXT))
 
     def _show_mood(self, status: dict, dim: Callable[[str], str]) -> None:

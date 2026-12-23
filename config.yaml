@@ -1,8 +1,10 @@
 # NOVA-AI settings.
 # Changes are picked up automatically on the next message; no restart needed.
 
-# What runs NOVA's AI model: "gemini" (Google's Gemini Live API, online),
-# "lm_studio" or "ollama" (both on your own computer).
+# NOVA's AI model runs on Google's Gemini Live API, online.
+
+# Only for a copy of NOVA that was started before December 23, 2026. After you
+# restart her, this line does nothing and can be deleted.
 ai_backend: "gemini"
 
 gemini:
@@ -14,35 +16,6 @@ gemini:
   # Which Live model to use. Leave empty ("") for "gemini-4-live". It has to be
   # a conversational Live model, such as "gemini-4-live" or "gemini-live-1".
   model: "gemini-4-live"
-
-lm_studio:
-  # Where LM Studio is running, as "address:port".
-  #   - Leave empty ("") to find LM Studio on this computer automatically.
-  #   - For another computer, use its local IP address, e.g. "192.168.1.50:1234".
-  #     On that computer, open LM Studio's Developer tab, start the server and
-  #     turn on "Serve on Local Network" (and allow the port through its firewall).
-  host: "192.168.0.77:1234"
-
-  # Which model to use, e.g. "qwen/qwen3-8b". Leave empty ("") to use whichever
-  # model is loaded. The model must support tool calling.
-  model: ""
-
-ollama:
-  # Where Ollama is running, as "address:port". Leave empty ("") for this
-  # computer (localhost:11434). For another computer, use its local IP, e.g.
-  # "192.168.1.50:11434", and on that computer set the environment variable
-  # OLLAMA_HOST=0.0.0.0 before starting Ollama (and allow port 11434 through
-  # its firewall).
-  host: "localhost:11434"
-
-  # Which model to use, e.g. "qwen3:8b" (download it first with
-  # "ollama pull qwen3:8b"). Leave empty ("") to use whichever model is loaded,
-  # or else the first one installed. The model must support tool calling.
-  model: "gpt-oss:20b-cloud"
-
-  # How many tokens of chat the model can read at once. Ollama's own default
-  # is small and would cut off NOVA's prompt. Higher needs more memory.
-  context_length: 8192
 
 # NOVA's personality and how it should talk. Write anything you like here.
 # (Instructions for using its tools are added automatically after this.)
@@ -115,7 +88,7 @@ about_me: |
 
 # What NOVA sees.
 history_length: 30          # Recent channel messages shown to the AI.
-memories_in_prompt: 20      # Memories shown to the AI (it can search for more).
+memories_in_prompt: 40      # Memories shown to the AI: half the most important, half the newest (it can search for more).
 messages_per_channel: 100   # Messages saved per channel when the bot starts.
 max_images: 3               # Most recent images shown to the AI (needs a vision model).
 
@@ -139,7 +112,7 @@ max_typing_seconds: 10       # Longest the typing indicator shows per message.
 # answers: if she doesn't reply the first time, she's asked again.
 always_reply_when_addressed: true
 
-# Some models (e.g. Qwen 3.5) write their reply as plain text instead of using
+# Sometimes the model writes its reply as plain text instead of using
 # the send tool. When this is on, that text is posted anyway (without any of
 # the model's thinking). She writes "(quiet)" when she means to stay silent.
 send_plain_text_replies: true
@@ -202,26 +175,166 @@ mood:
   enabled: true
 
 # Her Discord status changes every so often to what she's "doing", and she
-# knows about it. "hours" is when a status can show, e.g. "14-24" = 2pm to
-# midnight, "22-2" = 10pm to 2am. Leave hours out for any time.
+# knows about it. Add as many as you like. For each one:
+#   text:  what it says.
+#   type:  playing, listening, watching or competing. Discord adds the word, so
+#          "Minecraft" shows as "Playing Minecraft". Leave out for only the text.
+#   hours: when it can show, e.g. "14-24" = 2pm to midnight, "22-2" = 10pm to
+#          2am. Leave out for any time.
+#   dot:   online (green), idle (yellow moon) or dnd (red). Leave out for online.
 status:
   enabled: true
   change_minutes_min: 45
   change_minutes_max: 150
+  # Let NOVA also write her own statuses while she's chatting. Hers stay up
+  # as long as the ones below, then a new one is picked.
+  can_set_own: true
   options:
+    # Waking up and mornings
     - text: "☕ waking up"
       hours: "6-10"
-    - text: "🎧 listening to music"
+      dot: idle
+    - text: "🥣 breakfast"
+      hours: "6-10"
+    - text: "in bed scrolling"
+      hours: "6-11"
+      dot: idle
+    - text: "5 more minutes"
+      hours: "6-9"
+      dot: idle
+    - text: "the birds outside"
+      type: listening
+      hours: "6-9"
+    # School and daytime
     - text: "📚 doing homework 😩"
       hours: "13-19"
+      dot: dnd
+    - text: "pretending to do school"
+      hours: "9-15"
+    - text: "a lecture at 2x speed"
+      type: watching
+      hours: "9-15"
+      dot: dnd
+    - text: "the clock"
+      type: watching
+      hours: "10-15"
+    - text: "procrastinating"
+      hours: "12-22"
+    - text: "a race against my due dates"
+      type: competing
+      hours: "15-24"
+      dot: dnd
+    # Food
     - text: "🍜 getting food"
       hours: "11-14"
-    - text: "🎮 playing minecraft"
+      dot: idle
+    - text: "making spicy ramen"
+      hours: "17-22"
+      dot: idle
+    - text: "eating sour candy for dinner"
+      hours: "17-21"
+    - text: "staring into the fridge"
+      hours: "12-24"
+      dot: idle
+    - text: "snack run brb"
+      hours: "14-21"
+      dot: idle
+    # Games
+    - text: "Minecraft"
+      type: playing
       hours: "14-24"
-    - text: "📺 watching youtube"
+    - text: "Stardew Valley"
+      type: playing
+      hours: "10-24"
+    - text: "Fortnite"
+      type: playing
+      hours: "14-24"
+      dot: dnd
+    - text: "VALORANT"
+      type: playing
+      hours: "15-24"
+      dot: dnd
+    - text: "Terraria"
+      type: playing
+      hours: "12-24"
+    - text: "Roblox"
+      type: playing
+      hours: "12-22"
+    - text: "Hollow Knight"
+      type: playing
+      hours: "15-24"
+    - text: "Mario Kart"
+      type: playing
+      hours: "14-23"
+    - text: "the waiting game (gta6 online)"
+      type: playing
+    - text: "a ranked losing streak"
+      type: competing
+      hours: "15-24"
+      dot: dnd
+    # Music
+    - text: "🎧 music"
+      type: listening
+    - text: "lofi"
+      type: listening
+      hours: "9-2"
+    - text: "hyperpop"
+      type: listening
+      hours: "11-24"
+    - text: "the Minecraft soundtrack"
+      type: listening
+    - text: "the same song on repeat"
+      type: listening
+    # Watching stuff
+    - text: "YouTube"
+      type: watching
       hours: "18-24"
+    - text: "Obsession again"
+      type: watching
+      hours: "19-1"
+      dot: dnd
+    - text: "speedruns"
+      type: watching
+      hours: "15-2"
+    - text: "a 4 hour video essay"
+      type: watching
+      hours: "18-2"
+    - text: "cat videos"
+      type: watching
+    - text: "the chat 👀"
+      type: watching
+      hours: "9-24"
+    # Just vibes
+    - text: "bored out of my mind"
+      hours: "11-24"
+    - text: "touching grass (rare)"
+      hours: "11-18"
+      dot: idle
+    - text: "petting a cat"
+      hours: "9-22"
+      dot: idle
+    - text: "cleaning my room (lying)"
+      hours: "11-20"
+      dot: idle
+    - text: "brb"
+      hours: "10-23"
+      dot: idle
+    - text: "the pineapple pizza debate"
+      type: competing
+      hours: "11-24"
+    # Late at night
     - text: "🥱 so tired"
       hours: "22-2"
+      dot: idle
+    - text: "should be asleep rn"
+      hours: "23-3"
+    - text: "one more game"
+      hours: "22-2"
+      dot: dnd
+    - text: "the ceiling"
+      type: watching
+      hours: "23-3"
+      dot: idle
 
 # How she texts.
 texting:
@@ -250,6 +363,26 @@ channel_members:
   enabled: true
   in_prompt: 15         # Most online people named in her prompt (the rest are counted).
 
+# Talking in voice chats. Someone in a voice channel types !join (or asks her to
+# join), and !leave makes her go. This uses Gemini Live too and needs
+# GEMINI_API_KEY in .env. While she's in a call, what everyone says is sent to
+# Google; she posts a notice about that.
+voice:
+  enabled: true
+  # How she sounds. Listen to the voices at https://aistudio.google.com and use
+  # the name, e.g. "Leda", "Aoede", "Kore", "Zephyr" or "Puck".
+  name: "Callirrhoe"
+  # Which Live model to use. Leave empty ("") for the one under "gemini" above.
+  model: ""
+  # How long everyone has to be quiet before she may answer. Lower is snappier,
+  # higher makes her less likely to jump in while someone is thinking.
+  pause_seconds: 0.8
+  # She hears everything and decides each time whether to say something.
+  # false = everything she comes up with is said out loud.
+  decides_when_to_speak: true
+  # Leave after being the only one in the call for this long.
+  leave_after_minutes: 1
+
 # While she's asleep, NOVA "dreams": she goes over the day's chats, saves
 # what's worth remembering, tidies her memories and people notes, and plans
 # follow-ups. This is the only time she can delete memories.
@@ -270,7 +403,6 @@ follow_ups:
 gifs:
   enabled: true
   rating: "pg-13"       # g, pg, pg-13 or r.
-  max_per_hour: 3
 
 # Error handling.
 generation_timeout_seconds: 420  # Stop a response that takes longer than this.

@@ -232,7 +232,7 @@ def overview_view(status: dict, sent: list, nights: list, follow_ups: list, tota
     """
     memories, people = totals
     model = str(status.get("model") or "Not connected").rsplit("/", maxsplit=1)[-1]
-    backend = (status.get("lm_studio") or "") + (" · Sees images" if status.get("can_see_images") else "")
+    backend = (status.get("connection") or "") + (" · Sees images" if status.get("can_see_images") else "")
     tiles = [
         sleep_tile(status),
         mood_tile(status),

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional, cast
 
 import discord
-import lmstudio as lms
 
 from classes.agent_helpers import (
     ChatChannel,
@@ -27,14 +26,22 @@ from classes.agent_helpers import (
     save_json,
     utc_now,
 )
-from classes.agent_tools import ChannelTools, ChatTools, MemoryTools, PlanningTools, SleepTools
+from classes.agent_tools import (
+    CallChannelTools,
+    ChannelTools,
+    ChatTools,
+    MemoryTools,
+    PlanningTools,
+    SleepTools,
+    StatusTools,
+    VoiceTools,
+)
 from classes.config import Config, ConfigFile
 from classes.dreams import Dreamer
 from classes.followups import FollowUps
 from classes.gemini_backend import GeminiChat, GeminiClient
 from classes.memory import MemoryManager
-from classes.mood import Mood, StatusRotation
-from classes.ollama_backend import OllamaChat, OllamaClient
+from classes.mood import Mood, Status, StatusRotation
 from classes.people import People
 from classes.presence import prompt_lines as channel_member_lines
 from classes.sleep import SleepCycle, SleepPlan, SleepState, sleep_window
@@ -49,14 +56,15 @@ from constants import (
     SLEEP_CHANGES_PATH,
     STATUS_PATH,
     TOOL_INSTRUCTIONS,
+    VOICE_INSTRUCTIONS,
 )
 
 log = logging.getLogger(__name__)
 
 # Finds a channel to post a follow-up in: (channel id, DM user id) -> channel or None.
 ChannelResolver = Callable[[Optional[int], Optional[int]], Awaitable[Optional[ChatChannel]]]
-# Updates NOVA's Discord presence: (asleep, status text).
-PresenceSetter = Callable[[bool, Optional[str]], Awaitable[None]]
+# Updates NOVA's Discord presence: (asleep, status).
+PresenceSetter = Callable[[bool, Optional[Status]], Awaitable[None]]
 
 # What's printed when her sleep state changes.
 _SLEEP_EVENTS = {
@@ -70,7 +78,7 @@ _SLEEP_EVENTS = {
 
 
 class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA's live state lives here.
-    """Runs the Gemini Live, LM Studio or Ollama model with tools for replying and for memory."""
+    """Runs the Gemini Live model with tools for replying and for memory."""
 
     def __init__(
         self,
@@ -87,9 +95,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             memory (MemoryManager): The memory store NOVA reads and writes.
             get_history (Callable[[Any], list[dict]]): Returns the stored messages
                 (oldest first) for a channel.
-            config (ConfigFile): config.yaml; the AI connection, model, prompt and
+            config (ConfigFile): config.yaml; the model, prompt and
                 timings come from it.
-            set_presence (Optional[PresenceSetter]): Called with (asleep, status text)
+            set_presence (Optional[PresenceSetter]): Called with (asleep, status)
                 to update her Discord status.
             get_conversations (Optional[Callable[[], list[dict]]]): Returns every stored
                 conversation for nightly dreams, as dicts with "key", "label", "dm_with",
@@ -110,12 +118,11 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self.mood = Mood(self.rng)
         self.status = StatusRotation(self.rng)
         self.dreams = Dreamer(self, get_conversations)
+        self.voice_chats: Any = None  # VoiceChats, if voice is installed (set by bot.py).
 
         # The AI connection. The model handles one thing at a time.
         self._exit_stack = AsyncExitStack()
-        self._client: Any = None  # GeminiClient, lms.AsyncClient or OllamaClient.
-        self._client_target: Optional[tuple] = None  # What the client is connected to.
-        self._backend_name = "LM Studio"
+        self._client: Optional[GeminiClient] = None
         self._model_name: Optional[str] = None
         self._model_can_see = False  # Whether the current model accepts images.
         self.model_lock = asyncio.Lock()
@@ -143,8 +150,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         # Discord user IDs of people she's seen chatting, by lowercase username
         # (for real @pings and for DMing follow-ups).
         self.user_ids: dict[str, int] = {}
-        # When she last sent GIFs and follow-ups (for the limits in config.yaml).
-        self.gif_times: list[datetime] = []
+        # When she last sent follow-ups (for the limit in config.yaml).
         self._follow_up_times: list[datetime] = []
         self._started = datetime.now()
         self._my_name: Optional[str] = None
@@ -152,7 +158,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self.sent_ids: set[int] = set()
 
     async def __aenter__(self) -> "NovaAgent":
-        """Connect to Gemini Live, LM Studio or Ollama (or try again later if that fails).
+        """Connect to Gemini Live (or try again later if that fails).
 
         Returns:
             NovaAgent: This agent.
@@ -160,7 +166,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         try:
             await self.get_model()
         except Exception as error:
-            log.warning("Couldn't reach %s yet (%r). Will try again when needed.", self.config.get().backend_name, error)
+            log.warning("Couldn't reach Gemini Live yet (%r). Will try again when needed.", error)
             await self.disconnect()
         return self
 
@@ -408,8 +414,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             "energy": energy,
             "discord_status": "💤 sleeping" if asleep else self.status.text,
             "model": self._model_name,
-            "lm_studio": f"{self._backend_name} · {self._client.api_host}" if self._client else None,
-            "backend": self._backend_name,
+            "connection": f"Gemini Live · {self._client.api_host}" if self._client else None,
             "can_see_images": self._model_can_see,
             "dreaming": self.dreams.running,
             "thinking": self.model_lock.locked(),
@@ -482,7 +487,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         if set_presence is None:
             return
         asleep = self.sleep.state == SleepState.ASLEEP
-        status = None if asleep else self.status.text
+        status = None if asleep else self.status.current
 
         async def update() -> None:
             """Set her Discord presence, printing any error instead of raising it."""
@@ -814,12 +819,12 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         model = await self.get_model(config)
         images_note = IMAGES_VISIBLE_NOTE if self._model_can_see else IMAGES_HIDDEN_NOTE
         gif_note = f"\n{GIF_NOTE}" if _gifs_available(config) else ""
-        chat = self.new_chat(config, f"{self.persona(config)}\n\n{TOOL_INSTRUCTIONS}\n\n{images_note}{gif_note}")
+        chat = GeminiChat(f"{self.persona(config)}\n\n{TOOL_INSTRUCTIONS}\n\n{images_note}{gif_note}")
         history = self.get_history(channel)[-config.history_length :]
         image_numbers, image_handles = await self._prepare_images(history, config, f"@{my_name_in(channel)}")
         chat.add_user_message(self._build_prompt(channel, config, history, image_numbers, situation), images=image_handles)
 
-        chat_tools = ChatTools(self, channel, message, actions, config, history)
+        chat_tools = ChatTools(self, channel, message, actions, config, history, can_save=not reply_only)
         tools = [chat_tools.send_message] if reply_only else self._make_tools(chat_tools, config, allow_send)
 
         # Keep what the model wrote, to show in the console if she stays quiet.
@@ -891,7 +896,6 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             pass  # A broken connection can fail to close; it's discarded anyway.
         self._exit_stack = AsyncExitStack()
         self._client = None
-        self._client_target = None
 
     async def run_model(
         self, model: Any, chat: Any, tools: list[Callable], rounds: int, timeout: float, **kwargs: Any
@@ -899,13 +903,12 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """Let the model reply and use tools, and stop it properly if NOVA gives up.
 
         If the reply times out, fails, or is cancelled (e.g. she's woken from a
-        dream or the bot is stopping), the connection is closed. Otherwise LM
-        Studio keeps generating the abandoned reply ("Received unhandled message
-        ... for already closed channel") and her next replies wait behind it.
+        dream or the bot is stopping), the connection is closed, so the next reply
+        starts with a fresh one.
 
         Args:
             model (Any): The model, from get_model.
-            chat (Any): The chat to continue, from new_chat.
+            chat (Any): The chat to continue, a ``GeminiChat``.
             tools (list[Callable]): The tools the model may call.
             rounds (int): The most times to ask the model to respond.
             timeout (float): Seconds before giving up.
@@ -921,66 +924,34 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             log.info("The model finished in %.1fs", time.monotonic() - started)
         except BaseException as error:
             log.debug("The model stopped after %.1fs: %r", time.monotonic() - started, error)
-            await asyncio.shield(self.disconnect())  # Stops the generation on the server too.
+            await asyncio.shield(self.disconnect())
             if isinstance(error, asyncio.TimeoutError):
                 raise TimeoutError(f"generation took longer than {timeout:.0f}s") from None
             raise
 
-    def new_chat(self, config: Config, system_prompt: str) -> Any:
-        """Start a chat for whichever AI app config.yaml picks.
-
-        Args:
-            config (Config): The current settings.
-            system_prompt (str): The system prompt.
-
-        Returns:
-            Any: A ``GeminiChat``, an ``lmstudio.Chat`` or an ``OllamaChat``.
-        """
-        if config.ai_backend == "gemini":
-            return GeminiChat(system_prompt)
-        return OllamaChat(system_prompt) if config.ai_backend == "ollama" else lms.Chat(system_prompt)
-
     async def get_model(self, config: Optional[Config] = None) -> Any:
-        """Get the model to use right now, picking up model changes in config.yaml, LM Studio or Ollama.
-
-        Reconnects if the AI connection in config.yaml changed.
+        """Get the model to use right now, picking up model changes in config.yaml.
 
         Args:
             config (Optional[Config]): The current settings, or None to read them.
 
         Returns:
-            Any: The model (a ``GeminiModel``, an LM Studio model handle or an ``OllamaModel``).
+            Any: The model (a ``GeminiModel``).
 
         Raises:
-            Exception: If the AI can't be reached, has no model or (for Gemini) has no API key.
+            Exception: If Gemini can't be reached or there's no API key.
         """
         config = config or self.config.get()
-        target = config.backend_target
-        name = config.backend_name
-
-        if self._client is not None and target != self._client_target:
-            log.info("AI connection changed in config.yaml (now %s), reconnecting.", name)
-            await self.disconnect()
-            self._model_name = None
         if self._client is None:
-            client: Any
-            if config.ai_backend == "gemini":
-                client = GeminiClient()
-            elif config.ai_backend == "ollama":
-                client = OllamaClient(config.ollama_host, config.ollama_context_length)
-            else:
-                client = lms.AsyncClient(config.lm_studio_host)
-            self._client = await self._exit_stack.enter_async_context(client)
-            self._client_target = target
-            self._backend_name = name
-            log.info("Connected to %s at %s", name, self._client.api_host)
-        model = await self._client.llm.model(config.model_name)
+            self._client = await self._exit_stack.enter_async_context(GeminiClient())
+            log.info("Connected to Gemini Live at %s", self._client.api_host)
+        model = await self._client.llm.model(config.gemini_model)
 
         if model.identifier != self._model_name:
             if self._model_name is None:
-                log.info("Using %s model: %s", name, model.identifier)
+                log.info("Using Gemini Live model: %s", model.identifier)
             else:
-                log.info("%s model changed: %s -> %s", name, self._model_name, model.identifier)
+                log.info("Gemini Live model changed: %s -> %s", self._model_name, model.identifier)
             self._model_name = model.identifier
             await self._check_model(model)
         return model
@@ -1026,7 +997,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             try:
                 handles.append(await client.prepare_image(path))
             except Exception as error:
-                log.warning("Couldn't send image %s to %s: %r", path.name, self._backend_name, error)
+                log.warning("Couldn't send image %s to Gemini Live: %r", path.name, error)
                 continue
             numbers[path.relative_to(PROJECT_DIR).as_posix()] = len(handles)
         return numbers, handles
@@ -1083,8 +1054,69 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             ]
         )
 
+    # ----- Voice chats ------------------------------------------------------
+
+    def voice_prompt(self, channel: Any, members: list[Any]) -> str:
+        """Put everything NOVA should know in a voice chat into one system prompt.
+
+        Args:
+            channel (Any): The voice channel.
+            members (list[Any]): The people in it.
+
+        Returns:
+            str: The prompt.
+        """
+        config = self.config.get()
+        local = datetime.now()
+        names = [member.name for member in members]
+        notes = self.people.describe(names, None, local, config.people_in_prompt) if config.people_enabled else []
+        sleep_note = self.sleep.prompt_note()
+        return "\n".join(
+            [
+                self.persona(config),
+                "",
+                VOICE_INSTRUCTIONS,
+                "",
+                f"Server: {channel.guild.name}",
+                f"Voice channel: {channel.name}",
+                f"Your local time: {local:%A %H:%M}",
+                *self._about_you(config, local),
+                "",
+                "In the call when you joined:",
+                *(f"- {member.display_name} (@{member.name})" for member in members),
+                "",
+                "Your memories:",
+                *self._memory_lines(config, None),
+                *(["", "People in this call you know:", *notes] if notes else []),
+                *(["", sleep_note] if sleep_note else []),
+            ]
+        )
+
+    def voice_tools(self, channel: Any, text_channel_id: Optional[int]) -> list[Callable]:
+        """Build the tools NOVA can use while she's in a voice chat.
+
+        Args:
+            channel (Any): The voice channel.
+            text_channel_id (Optional[int]): Where to ask follow-ups she plans, or None to DM people.
+
+        Returns:
+            list[Callable]: The tool functions.
+        """
+        config = self.config.get()
+        tools: list[Callable] = MemoryTools(self.memory, None, False).tools(can_delete=False)
+        planning = PlanningTools(self.people, self.follow_ups, self.user_ids, text_channel_id, None)
+        if config.people_enabled:
+            tools.append(planning.note_about_person)
+        if config.follow_ups_enabled:
+            tools.append(planning.add_follow_up)
+        channels = CallChannelTools(channel)
+        tools.append(channels.read_channel)
+        if config.channel_members_enabled:
+            tools.append(channels.check_channel)
+        return tools
+
     def _memory_lines(self, config: Config, dm_with: Optional[str]) -> list[str]:
-        """Return her most important memories for the prompt.
+        """Return memories for the prompt: half her most important ones, then her newest.
 
         Args:
             config (Config): The current settings (for memories_in_prompt).
@@ -1095,7 +1127,11 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         memories = [
             m for m in self.memory.fetch_memories(order_by="importance DESC, updated_at DESC") if can_see_memory(m, dm_with)
-        ][: config.memories_in_prompt]
+        ]
+        limit = max(0, config.memories_in_prompt)
+        top, rest = memories[: (limit + 1) // 2], memories[(limit + 1) // 2 :]
+        # Without room for the newest, old important memories would crowd out everything she just saved.
+        memories = top + sorted(rest, key=lambda m: m["updated_at"], reverse=True)[: limit - len(top)]
         return [memory_line(m) for m in memories] or ["(no memories yet)"]
 
     def _about_you(self, config: Config, local: datetime) -> list[str]:
@@ -1164,13 +1200,28 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             tools.append(planning.add_follow_up)
         if config.channel_members_enabled and dm_with is None:
             tools.append(ChannelTools(channel).check_channel)
+        if self.voice_chats is not None and config.voice_enabled and _in_voice(chat_tools.message):
+            tools.append(VoiceTools(self.voice_chats, cast(discord.Message, chat_tools.message)).join_voice)
 
         sleep_tools = SleepTools(self, config)
         if config.sleep_enabled and config.sleep_can_change_schedule:
             tools += [sleep_tools.check_sleep_schedule, sleep_tools.change_sleep_schedule]
         if self.sleepy():
             tools.append(sleep_tools.go_to_sleep)
-        return tools
+        return tools + StatusTools(self, config).tools()
+
+
+def _in_voice(message: Optional[discord.Message]) -> bool:
+    """Check whether whoever wrote a message is in a voice channel, so NOVA could join them.
+
+    Args:
+        message (Optional[discord.Message]): The message, if any.
+
+    Returns:
+        bool: True if they're in one.
+    """
+    state = getattr(message.author, "voice", None) if message is not None else None
+    return state is not None and state.channel is not None
 
 
 def _gifs_available(config: Config) -> bool:
@@ -1209,7 +1260,7 @@ def _situation(message: discord.Message, asked_by: Optional[discord.Message], wa
             "(You were away from your phone for a few minutes and just saw these "
             'messages. You can mention it casually if it fits, like "sorry was afk".)\n' + situation
         )
-    return situation + _VOICE_REMINDER
+    return situation + _VOICE_REMINDER + _MEMORY_REMINDER
 
 
 # Small models drift back to chatbot talk, so her voice is repeated at the very
@@ -1218,6 +1269,12 @@ _VOICE_REMINDER = (
     "\n(If you send something, text like yourself: a 17 year old gamer girl. Short, "
     'lowercase, slang, lazy typos. Never "hope you\'re having a great day", "let me know", '
     "or anything a customer service bot would say. Don't bring up servers, setups or pings unless someone asks.)"
+)
+
+# Here for the same reason: without it she answers and forgets to save anything.
+_MEMORY_REMINDER = (
+    "\n(Whether or not you say something: if there's anything new in the chat you'd want to know later, "
+    "save it with save_memory too.)"
 )
 
 

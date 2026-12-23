@@ -1,9 +1,4 @@
-"""Talk to Google's Gemini Live API the same way NOVA talks to LM Studio.
-
-These classes copy the small part of the LM Studio SDK that NOVA uses
-(AsyncClient, llm.model(), model.act(), Chat, prepare_image), like
-ollama_backend.py does, so the rest of the bot doesn't need to know which one
-it's using. Needs ``pip install google-genai`` and a GEMINI_API_KEY in .env.
+"""Talk to Google's Gemini Live API. Needs a GEMINI_API_KEY in .env.
 
 Live models always answer out loud. NOVA's messages come from her send_message
 tool, which gets normal text, so the audio is thrown away. Anything she says
@@ -22,7 +17,7 @@ from typing import Any, Callable, Optional
 from google import genai
 from google.genai import types
 
-from classes.ollama_backend import _coerce_args, _result_text, tool_schema
+from classes.tool_calls import coerce_args, result_text, tool_schema
 
 # Available on the free tier, and allows typed (not spoken) conversations.
 DEFAULT_MODEL = "gemini-4-live"
@@ -56,7 +51,7 @@ def _image_type(data: bytes) -> Optional[str]:
     return None
 
 
-def _declaration(tool: Callable) -> types.FunctionDeclaration:
+def declare_tool(tool: Callable) -> types.FunctionDeclaration:
     """Describe a Python function as a Gemini tool, from its signature and docstring.
 
     Args:
@@ -77,8 +72,33 @@ def _declaration(tool: Callable) -> types.FunctionDeclaration:
     )
 
 
+async def call_tool(tools: dict[str, Callable], call: types.FunctionCall) -> types.FunctionResponse:
+    """Run one tool the model asked for.
+
+    Args:
+        tools (dict[str, Callable]): The tools the model may call, by name.
+        call (types.FunctionCall): The model's request.
+
+    Returns:
+        types.FunctionResponse: The tool's result, or the error as text.
+    """
+    name = call.name or ""
+    tool = tools.get(name)
+    if tool is None:
+        response = {"error": f"there's no tool called {name!r}."}
+    else:
+        try:
+            result = tool(**coerce_args(tool, call.args or {}))
+            if inspect.isawaitable(result):
+                result = await result
+            response = {"output": result_text(result)}
+        except Exception as error:  # Tell the model what went wrong.
+            response = {"error": str(error)}
+    return types.FunctionResponse(id=call.id, name=name, response=response)
+
+
 class GeminiChat:
-    """A conversation to send to Gemini (like lmstudio.Chat)."""
+    """A conversation to send to Gemini."""
 
     def __init__(self, system_prompt: str = ""):
         """Start a chat with a system prompt.
@@ -100,7 +120,7 @@ class GeminiChat:
 
 
 class GeminiModel:
-    """One Gemini Live model (like an lmstudio LLM handle)."""
+    """One Gemini Live model."""
 
     def __init__(self, client: GeminiClient, identifier: str):
         """Wrap a model name.
@@ -138,7 +158,7 @@ class GeminiModel:
             tools (list[Callable]): The tool functions the model may call.
             max_prediction_rounds (int): The most times the model may call tools.
             on_message (Optional[Callable[[Any], None]]): Called with what the model said
-                out loud (shaped like an LM Studio message: ``.role`` and ``.content[i].text``).
+                out loud (an object with ``.role`` and ``.content[i].text``).
 
         Raises:
             google.genai.errors.APIError: If Gemini refuses the request or the connection drops.
@@ -149,7 +169,7 @@ class GeminiModel:
             response_modalities=[types.Modality.AUDIO],  # The only kind Live models support.
             output_audio_transcription=types.AudioTranscriptionConfig(),
             system_instruction=chat.system_prompt or None,
-            tools=[types.Tool(function_declarations=[_declaration(tool) for tool in tools])] if tools else None,
+            tools=[types.Tool(function_declarations=[declare_tool(tool) for tool in tools])] if tools else None,
         )
         spoken: list[str] = []
         rounds = 0
@@ -168,7 +188,7 @@ class GeminiModel:
                 if content and content.output_transcription and content.output_transcription.text:
                     spoken.append(content.output_transcription.text)
                 if message.tool_call and message.tool_call.function_calls:
-                    results = [await self._call(by_name, call) for call in message.tool_call.function_calls]
+                    results = [await call_tool(by_name, call) for call in message.tool_call.function_calls]
                     rounds += 1
                     if rounds >= max(1, max_prediction_rounds):
                         break
@@ -177,30 +197,6 @@ class GeminiModel:
         text = "".join(spoken).strip()
         if on_message is not None and text:
             on_message(SimpleNamespace(role="assistant", content=[SimpleNamespace(text=text)]))
-
-    async def _call(self, by_name: dict[str, Callable], call: types.FunctionCall) -> types.FunctionResponse:
-        """Run one tool the model asked for.
-
-        Args:
-            by_name (dict[str, Callable]): The tools the model may call, by name.
-            call (types.FunctionCall): The model's request.
-
-        Returns:
-            types.FunctionResponse: The tool's result, or the error as text.
-        """
-        name = call.name or ""
-        tool = by_name.get(name)
-        if tool is None:
-            response = {"error": f"there's no tool called {name!r}."}
-        else:
-            try:
-                result = tool(**_coerce_args(tool, call.args or {}))
-                if inspect.isawaitable(result):
-                    result = await result
-                response = {"output": _result_text(result)}
-            except Exception as error:  # Tell the model, like LM Studio does.
-                response = {"error": str(error)}
-        return types.FunctionResponse(id=call.id, name=name, response=response)
 
 
 class _Models:
@@ -225,7 +221,7 @@ class _Models:
 
 
 class GeminiClient:
-    """Connection to the Gemini API (like lmstudio.AsyncClient)."""
+    """Connection to the Gemini API."""
 
     api_host = "generativelanguage.googleapis.com"
 
