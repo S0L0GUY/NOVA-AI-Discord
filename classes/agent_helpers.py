@@ -220,6 +220,25 @@ def dm_partner(channel: Any) -> Optional[str]:
     return recipient.name if recipient else "someone"
 
 
+# "join the vc", "hop on call", "get in voice", "join back"...
+_JOIN_VOICE = re.compile(
+    r"\b(?:join|hop|get|come|jump|pull up)\b[^.!?\n]{0,30}\b(?:vc|voice|call)\b|\bjoin back\b|\bvc with (?:me|us)\b",
+    re.IGNORECASE,
+)
+
+
+def wants_me_in_voice(text: str) -> bool:
+    """Check whether a message looks like it asks someone to get in a voice chat.
+
+    Args:
+        text (str): The message.
+
+    Returns:
+        bool: True if it does.
+    """
+    return bool(_JOIN_VOICE.search(text))
+
+
 def my_name_in(channel: Any) -> str:
     """Return NOVA's username, in a server channel or a DM.
 

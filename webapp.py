@@ -152,6 +152,23 @@ def connection_view(status: dict) -> dict:
     return {"online": False, "label": "Offline", "color": "red", "detail": detail}
 
 
+def countdown(status: dict, until: Optional[datetime], label: str) -> dict:
+    """Make the part of a tile that counts down to when NOVA is back.
+
+    Args:
+        status (dict): The contents of status.json.
+        until (Optional[datetime]): The local time she's back.
+        label (str): What to show before the time that's left, like "Back in".
+
+    Returns:
+        dict: "countdown" with the "label" and "until" (in milliseconds, for JavaScript), or {} if she
+        isn't gone or the bot isn't running.
+    """
+    if until is None or until <= datetime.now() or not connection_view(status)["online"]:
+        return {}
+    return {"countdown": {"label": label, "until": int(until.timestamp() * 1000)}}
+
+
 def sleep_tile(status: dict) -> dict:
     """Describe whether NOVA is awake.
 
@@ -164,12 +181,14 @@ def sleep_tile(status: dict) -> dict:
     state = status.get("state")
     value, color = STATES.get(str(state), ("Unknown", "gray"))
     wake, bed = parse_time(status.get("wake_up")), parse_time(status.get("bedtime"))
-    sub = "Pings wake her at night"
+    sub, extra = "Pings wake her at night", {}
+    if state == "asleep":
+        extra = countdown(status, wake, "Wakes up in")
     if state in ("asleep", "woken") and wake:
         sub = f"Wakes up at {wake:%H:%M}"
     elif state == "bedtime" and bed:
         sub = f"Bedtime was {bed:%H:%M}"
-    return {"title": "Sleep", "value": value, "sub": sub, "color": color}
+    return {"title": "Sleep", "value": value, "sub": sub, "color": color, **extra}
 
 
 def mood_tile(status: dict) -> dict:
@@ -204,17 +223,18 @@ def activity_tile(status: dict) -> dict:
         dict: The tile.
     """
     value, sub, color = "Idle", "Waiting for messages", "text"
-    if status.get("dreaming"):
+    away = countdown(status, parse_time(status.get("away_until")), "Back in")
+    if away:
+        value, sub, color = "Away", "Not looking at her phone", "yellow"
+    elif status.get("dreaming"):
         value, sub, color = "Dreaming", "Tidying up today's memories", "purple"
     elif status.get("thinking"):
         value, sub, color = "Thinking", "Working on a reply", "blue"
-    elif status.get("afk_in"):
-        value, sub, color = "Away", "Not looking at her phone", "yellow"
     started = parse_time(status.get("started"))
     if started:
         minutes = int((datetime.now() - started).total_seconds() // 60)
         sub += f" · Up {minutes // 60}h {minutes % 60}m"
-    return {"title": "Right Now", "value": value, "sub": sub, "color": color}
+    return {"title": "Right Now", "value": value, "sub": sub, "color": color, **away}
 
 
 def overview_view(status: dict, sent: list, nights: list, follow_ups: list, totals: tuple[int, int]) -> dict:

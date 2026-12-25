@@ -15,6 +15,7 @@ import discord
 from classes.agent_helpers import (
     ChatChannel,
     can_see_memory,
+    clock,
     dm_partner,
     final_answer,
     format_message,
@@ -23,6 +24,7 @@ from classes.agent_helpers import (
     mentions_self,
     my_name_in,
     people_in,
+    wants_me_in_voice,
     save_json,
     time_line,
     utc_now,
@@ -77,6 +79,12 @@ _SLEEP_EVENTS = {
     "woke_up": "NOVA woke up.",
 }
 
+# She's in the middle of a conversation if she and someone else both talked this recently.
+CONVERSATION_TIME = timedelta(minutes=10)
+
+# Someone who writes this soon after her is probably still talking with her.
+REPLY_TIME = timedelta(minutes=3)
+
 
 class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA's live state lives here.
     """Runs the Gemini Live model with tools for replying and for memory."""
@@ -120,6 +128,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self.status = StatusRotation(self.rng)
         self.dreams = Dreamer(self, get_conversations)
         self.voice_chats: Any = None  # VoiceChats, if voice is installed (set by bot.py).
+        self.chess_games: Any = None  # ChessGames, if the chess package is installed (set by bot.py).
 
         # The AI connection. The model handles one thing at a time.
         self._exit_stack = AsyncExitStack()
@@ -134,8 +143,11 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self._handled: dict[int, int] = {}
         self._waiting: dict[int, asyncio.Task] = {}
         self._addressed: dict[int, discord.Message] = {}
-        # Per channel: when NOVA will be back if she's "away from her phone".
-        self._afk_until: dict[int, datetime] = {}
+        # When NOVA will be back if she's "away from her phone", and for how many
+        # minutes she's about to go once she's told the people she's talking with.
+        self._away_until: Optional[datetime] = None
+        self._leaving_for: Optional[float] = None
+        self._going_to_bed: Optional[asyncio.Task] = None
         # For breaking the ice in quiet channels: when each silence started and how
         # long to wait for it, the last thing a person said when she last tried,
         # and when she broke a silence (for the daily limit).
@@ -179,6 +191,8 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         for task in self._waiting.values():
             task.cancel()
+        if self._going_to_bed is not None:
+            self._going_to_bed.cancel()
         self.dreams.stop()
         await self.disconnect()
 
@@ -197,7 +211,8 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
 
         NOVA waits until the channel has been quiet for a moment, then looks
         at everything new at once and decides whether to respond. While she's
-        asleep she ignores messages unless she's pinged.
+        asleep she ignores messages unless she's pinged. She never answers
+        (or wakes up for) messages in channels listed in never_message_in.
 
         Args:
             message (discord.Message): The new message.
@@ -210,6 +225,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         self.remember_user(message.author)
         if config.people_enabled:
             self.people.seen(message.author.name, now)
+        if not config.may_message_in(message.channel):
+            log.debug("NOVA doesn't post in #%s (never_message_in), so she won't answer.", message.channel)
+            return
         woke = self.sleep.on_message(now, pinged)
         if woke == "ignore":
             return
@@ -226,25 +244,70 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             self._addressed[channel_id] = message
         self._latest[channel_id] = message
 
+        invited = addressed and self._can_join_voice(message, config) and wants_me_in_voice(message.content)
+        if invited:
+            self.come_back()  # People are waiting for her in voice, so she looks at her phone.
+
         # A new message restarts the pause, like someone still reading.
         waiting = self._waiting.get(channel_id)
         if waiting is not None and not waiting.done():
             waiting.cancel()
-        elif channel_id not in self._afk_until:
+        elif not self.away and not invited:
             # Start of a new burst of messages: sometimes she's away from her phone.
-            self._maybe_go_afk(channel_id, config, now)
+            self._maybe_go_afk(config, now)
         self._waiting[channel_id] = asyncio.create_task(self._respond_after_pause(channel_id))
 
-    def _maybe_go_afk(self, channel_id: int, config: Config, now: datetime) -> None:
-        """Sometimes NOVA doesn't see new messages for a few minutes, like a person.
+    def _can_join_voice(self, message: discord.Message, config: Config) -> bool:
+        """Check whether she could join a voice chat in the server a message is from.
 
         Args:
-            channel_id (int): The channel the messages are in.
+            message (discord.Message): The message.
+            config (Config): The current settings.
+
+        Returns:
+            bool: False in DMs, or if voice is off or not installed.
+        """
+        return self.voice_chats is not None and config.voice_enabled and getattr(message.channel, "guild", None) is not None
+
+    @property
+    def away(self) -> bool:
+        """Whether she's away from her phone right now.
+
+        Returns:
+            bool: True until she's back.
+        """
+        return self._away_until is not None and datetime.now() < self._away_until
+
+    def _go_away(self, minutes: float) -> None:
+        """Put her phone down for a while.
+
+        Args:
+            minutes (float): For how long.
+        """
+        self._away_until = datetime.now() + timedelta(minutes=minutes)
+        log.info("NOVA is away from her phone for %.0f min.", minutes)
+        self._write_status(self.config.get())  # So the dashboard's countdown starts right away.
+
+    def come_back(self) -> None:
+        """Pick her phone up again, if she was away."""
+        if self.away:
+            self._away_until = None
+            log.info("NOVA is back at her phone early.")
+            self._write_status(self.config.get())
+
+    def _maybe_go_afk(self, config: Config, now: datetime) -> None:
+        """Sometimes NOVA goes away from her phone for a few minutes, like a person.
+
+        If she's in the middle of a conversation, she says so first (see _leave).
+
+        Args:
             config (Config): The current settings (for the chance and how long).
             now (datetime): The current local time.
         """
-        if self.sleep.state != SleepState.AWAKE or config.texting_afk_chance <= 0:
+        if self.sleep.state != SleepState.AWAKE or config.texting_afk_chance <= 0 or self._leaving_for is not None:
             return
+        if self.chess_games is not None and self.chess_games.games:
+            return  # She'd still be making moves.
         chance = config.texting_afk_chance
         if config.mood_enabled:
             chance *= self.mood.afk_factor(now, self.hours_to_bedtime(config, now), False)
@@ -252,8 +315,10 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             return
         low, high = sorted((config.texting_afk_minutes_min, config.texting_afk_minutes_max))
         minutes = self.rng.uniform(low, high)
-        self._afk_until[channel_id] = now + timedelta(minutes=minutes)
-        log.info("NOVA is away from her phone for %.0f min before seeing the new messages.", minutes)
+        if self._conversations() or (self.voice_chats is not None and self.voice_chats.has_company()):
+            self._leaving_for = minutes
+        else:
+            self._go_away(minutes)
 
     async def _respond_after_pause(self, channel_id: int) -> None:
         """Wait for the chat to settle, then let NOVA respond to the newest message.
@@ -267,36 +332,243 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         pause = self.config.get().reading_pause_seconds
         await asyncio.sleep(pause * self.rng.uniform(0.7, 1.3))
-        afk_until = self._afk_until.get(channel_id)
-        if afk_until is not None:
-            await asyncio.sleep(max(0.0, (afk_until - datetime.now()).total_seconds()))
-            self._afk_until.pop(channel_id, None)
-        # From here on, newer messages start a new task instead of cancelling this one.
-        self._waiting.pop(channel_id, None)
+        was_away = False
+        while True:
+            while self.away:
+                was_away = True
+                await asyncio.sleep(1)
+            # From here on, newer messages start a new task instead of cancelling this one.
+            if self._waiting.get(channel_id) is asyncio.current_task():
+                self._waiting.pop(channel_id)
 
-        async with self.model_lock:
-            message = self._latest[channel_id]
-            if self._handled.get(channel_id) == message.id:
-                return  # Already responded to everything up to this message.
-            self._handled[channel_id] = message.id
-            asked_by = self._addressed.pop(channel_id, None)
-            channel = cast(ChatChannel, message.channel)
-            if self.answered_since(channel, message.id):
-                log.warning("NOVA already answered in #%s (another copy of the bot?); skipping.", channel)
+            async with self.model_lock:
+                if self.away:
+                    continue  # She left while this was waiting for its turn.
+                minutes, self._leaving_for = self._leaving_for, None
+                if minutes is not None and await self._leave(minutes):
+                    continue  # Whatever she hasn't answered yet has to wait until she's back.
+                await self._respond_to_latest(channel_id, was_away)
                 return
 
-            situation = _situation(message, asked_by, was_afk=afk_until is not None)
-            acted = await self._respond_with_retries(channel, message, situation)
+    async def _respond_to_latest(self, channel_id: int, was_away: bool) -> None:
+        """Let NOVA respond to the newest message in a channel. Call it while holding the model lock.
 
-            if asked_by is not None and not acted and self.config.get().always_reply_when_addressed:
-                log.info("NOVA didn't answer @%s; asking her again.", asked_by.author.name)
-                await self._respond_with_retries(
-                    channel,
-                    message,
-                    f"(@{asked_by.author.name} is talking to you directly and waiting for an "
-                    "answer. Call send_message now with your reply.)",
-                    reply_only=True,
+        Args:
+            channel_id (int): The channel to respond in.
+            was_away (bool): Whether she was away from her phone when the messages came in.
+        """
+        message = self._latest[channel_id]
+        if self._handled.get(channel_id) == message.id:
+            return  # Already responded to everything up to this message.
+        self._handled[channel_id] = message.id
+        asked_by = self._addressed.pop(channel_id, None)
+        channel = cast(ChatChannel, message.channel)
+        if self.answered_since(channel, message.id):
+            log.warning("NOVA already answered in #%s (another copy of the bot?); skipping.", channel)
+            return
+
+        if asked_by is None and not self._wants_to_talk(channel, message):
+            log.debug("NOVA is only reading along in #%s.", channel)
+            # No message to react to and nothing to send with, but she can still save memories.
+            await self._respond_with_retries(channel, None, _READING_ALONG + _MEMORY_REMINDER, allow_send=False)
+            return
+
+        situation = _situation(message, asked_by, was_afk=was_away)
+        ask = asked_by or message  # Who to join in voice, if that's what they want.
+        if (
+            self._can_join_voice(ask, self.config.get())
+            and wants_me_in_voice(ask.content)
+            and channel.guild.id not in self.voice_chats.calls
+        ):
+            message = ask
+            situation = (
+                f"(It looks like @{ask.author.name} wants you in the voice chat. If they mean you, call join_voice now, "
+                'before you send anything, then say something short like "omw".)\n' + situation
+            )
+        acted = await self._respond_with_retries(channel, message, situation)
+
+        if asked_by is not None and not acted and self.config.get().always_reply_when_addressed:
+            log.info("NOVA didn't answer @%s; asking her again.", asked_by.author.name)
+            await self._respond_with_retries(
+                channel,
+                message,
+                f"(@{asked_by.author.name} is talking to you directly and waiting for an "
+                "answer. Call send_message now with your reply.)",
+                reply_only=True,
+            )
+
+    def _wants_to_talk(self, channel: ChatChannel, message: discord.Message) -> bool:
+        """Decide whether she may say something about messages that don't ping or name her.
+
+        Gemini answers nearly everything it's allowed to, so this is up to chance, like
+        a person who doesn't jump in on every message.
+
+        Args:
+            channel (ChatChannel): Where the message is.
+            message (discord.Message): The newest message.
+
+        Returns:
+            bool: False if she should only read along this time.
+        """
+        if dm_partner(channel) is not None:
+            return True
+        config = self.config.get()
+        if not message.mentions and message.reference is None and wants_me_in_voice(message.content):
+            return True  # They may mean her.
+        if not self._talking_with(channel, message):
+            return self.rng.random() < config.texting_chime_in_chance
+        return "?" in message.content or self.rng.random() < config.texting_keep_talking_chance
+
+    def _talking_with(self, channel: ChatChannel, message: discord.Message) -> bool:
+        """Check whether a message is probably part of a conversation with her.
+
+        Args:
+            channel (ChatChannel): Where the message is.
+            message (discord.Message): The newest message.
+
+        Returns:
+            bool: True if she just talked, and this is from who she talked to or the only one who answered.
+        """
+        if message.mentions or message.reference is not None:
+            return False  # It's for someone else; pings and replies to her never get here.
+        me, author = f"@{my_name_in(channel)}", f"@{message.author.name}"
+        history = self.get_history(channel)
+        last = next((i for i in range(len(history) - 1, -1, -1) if history[i]["username"] == me), None)
+        if last is None or history[last]["time_sent"] < (utc_now() - REPLY_TIME).isoformat(timespec="seconds"):
+            return False
+        before = _last_from_people(history[:last], me)
+        since = {m["username"] for m in history[last + 1 :]}
+        return since == {author} or (before is not None and before["username"] == author)
+
+    # ----- Saying bye before she goes ---------------------------------------
+
+    def _conversations(self) -> list[ChatChannel]:
+        """Find the text channels and DMs where she's in the middle of a conversation.
+
+        Returns:
+            list[ChatChannel]: The channels where both she and someone else talked in the last few minutes.
+        """
+        since = (utc_now() - CONVERSATION_TIME).isoformat(timespec="seconds")
+        found = []
+        for message in self._latest.values():
+            channel = cast(ChatChannel, message.channel)
+            me = f"@{my_name_in(channel)}"
+            talked = {m["username"] for m in self.get_history(channel) if m["time_sent"] >= since}
+            if me in talked and len(talked) > 1:
+                found.append(channel)
+        return found
+
+    async def _leave(self, minutes: float) -> bool:
+        """Tell the people she's talking with that she'll be away for a bit, then go.
+
+        Call it while holding the model lock.
+
+        Args:
+            minutes (float): How long she'll be away.
+
+        Returns:
+            bool: False if she couldn't tell anyone, so she stays.
+        """
+        minutes = max(1, round(minutes))  # So she's really back when she says she is.
+        how_long = "about a minute" if minutes == 1 else f"about {minutes} minutes"
+        told = await self._say_bye(
+            f"You're about to put your phone down for {how_long}. Before you go, tell the people here that you're "
+            f"leaving for a bit and that you'll be back in {how_long}, "
+            'casually, like "brb like 5 min, gotta eat" (but with the real time).'
+        )
+        if self.voice_chats is not None:
+            heard = await self.voice_chats.say_goodbye(
+                f"[You're about to put your phone down for {how_long}. You'll stay in the call, but you won't hear "
+                f"anyone until you're back. Tell them you're going and that you'll be back in {how_long}. One short "
+                "sentence. They can hear you, so just say it.]"
+            )
+            told = told or heard
+        if told:
+            self._go_away(minutes)
+        else:
+            log.info("NOVA couldn't tell anyone she's leaving, so she's staying.")
+        return told
+
+    async def _say_bye(self, going: str, skip: Optional[int] = None) -> bool:
+        """Say in every text conversation she's in that she's going. Call it while holding the model lock.
+
+        Args:
+            going (str): Where she's going, for how long, and what to say.
+            skip (Optional[int]): A channel ID where she already said it.
+
+        Returns:
+            bool: True if she said it anywhere.
+        """
+        told = False
+        for channel in self._conversations():
+            if channel.id == skip:
+                continue
+            latest = self._latest[channel.id]
+            asked_by = self._addressed.get(channel.id)
+            new = self._handled.get(channel.id) != latest.id
+            answer = ""
+            if new and asked_by is not None:
+                answer = f" @{asked_by.author.name} is talking to you, so answer them in the same message."
+            elif new:
+                answer = f" If @{latest.author.name}'s last message is for you, answer it in the same message."
+            situation = f"({going} Say it with send_message.{answer})" + _VOICE_REMINDER
+            if await self._respond_with_retries(channel, latest if new else None, situation, reply_only=True):
+                told = True
+                self._handled[channel.id] = latest.id
+                if self._addressed.get(channel.id) is asked_by:
+                    self._addressed.pop(channel.id, None)
+        return told
+
+    def start_going_to_bed(self, channel_id: int, actions: list[str]) -> None:
+        """Go to sleep once she's done with what she's doing now, and has said goodnight.
+
+        Args:
+            channel_id (int): Where she decided to go to sleep.
+            actions (list[str]): What she's doing there; with a "message" in it, she already said goodnight there.
+        """
+        if self._going_to_bed is not None and not self._going_to_bed.done():
+            return
+
+        async def go() -> None:
+            """Go to bed, logging any error instead of raising it."""
+            try:
+                await self._go_to_bed(lambda: channel_id if "message" in actions else None)
+            except Exception as error:
+                log.exception("NOVA had trouble going to sleep: %r", error)
+
+        self._going_to_bed = asyncio.create_task(go())
+
+    async def _go_to_bed(self, said_in: Callable[[], Optional[int]] = lambda: None) -> None:
+        """Say goodnight and until when she'll sleep wherever she's talking with people, then fall asleep.
+
+        Args:
+            said_in (Callable[[], Optional[int]]): Returns the ID of the channel where she just said goodnight, if any.
+        """
+        async with self.model_lock:
+            if not self.sleepy():
+                return  # It's morning already, she moved her bedtime, or she's asleep.
+            until = f" until about {self._wake_time()}" if self.sleep.window else ""
+            await self._say_bye(
+                f"You're going to sleep now, and you'll be asleep{until}. Say a quick goodnight and tell them when "
+                "you'll be up. If you already told them both here tonight, do nothing.",
+                skip=said_in(),
+            )
+            if self.voice_chats is not None:
+                await self.voice_chats.say_goodbye(
+                    f"[You're going to sleep now{until}, and you'll leave the call right after this. Say goodnight and "
+                    "tell them when you'll be up. One short sentence. They can hear you, so just say it.]"
                 )
+            if self.sleep.go_to_sleep():
+                log.info("NOVA went to sleep.")
+                self.update_presence()
+
+    def _wake_time(self) -> str:
+        """Say when she'll wake up from the night under way.
+
+        Returns:
+            str: Like "6:00 AM" ("" if it isn't night).
+        """
+        return clock(self.sleep.window[1]).split(" ", 1)[1] if self.sleep.window else ""
 
     def answered_since(self, channel: ChatChannel, message_id: int) -> bool:
         """Check whether a message from NOVA that this copy didn't send came after a message.
@@ -330,22 +602,26 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         config = self.config.get()
         now = datetime.now()
+        if self.sleep.overdue(now, config.sleep_force_after_minutes) and self._sleep_window(config, now) is not None:
+            log.info("NOVA stayed up too long, so she's going to sleep now.")
+            await self._go_to_bed()
+            now = datetime.now()
         self._update_sleep(config, now)
         self._update_status(config, now)
 
-        if self.sleep.reminder_due(now, config.sleep_reminder_minutes) and not self._waiting:
+        if self.sleep.reminder_due(now, config.sleep_reminder_minutes) and not self._waiting and not self.away:
             await self._bedtime_reminder(now)
         if self._good_morning_at and now >= self._good_morning_at:
             self._good_morning_at = None
             if self.sleep.state == SleepState.AWAKE:
                 await self._say_good_morning(channels)
-        if config.follow_ups_enabled and self.sleep.state == SleepState.AWAKE:
+        if config.follow_ups_enabled and self.sleep.state == SleepState.AWAKE and not self.away:
             await self._send_follow_up(config, now)
         if config.dreams_enabled:
             self.dreams.maybe_start(config, now)
 
         self._ticks += 1
-        if self._ticks % 5 == 0 and self.sleep.state == SleepState.AWAKE:
+        if self._ticks % 5 == 0 and self.sleep.state == SleepState.AWAKE and not self.away:
             await self.check_quiet_channels(channels)
 
         if channels:
@@ -419,7 +695,8 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             "can_see_images": self._model_can_see,
             "dreaming": self.dreams.running,
             "thinking": self.model_lock.locked(),
-            "afk_in": len(self._afk_until),
+            "afk_in": int(self.away),
+            "away_until": self._away_until.isoformat(timespec="seconds") if self._away_until and self.away else None,
         }
         try:
             save_json(STATUS_PATH, status)
@@ -518,6 +795,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         if channel is None:
             log.warning("Couldn't find where to follow up with @%s; dropped it.", item["username"])
             return
+        if not config.may_message_in(channel):
+            log.info("NOVA doesn't post in #%s, so she dropped her follow-up with @%s.", channel, item["username"])
+            return
         if channel.id in self._waiting:
             self.follow_ups.items.append(item)  # Busy chat; try again next minute.
             return
@@ -567,24 +847,22 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         self.sleep.mark_reminded(now)
         channel = self._last_channel
-        if channel is None:
-            # Nobody's been talking to her, so she just goes to bed.
-            self.sleep.go_to_sleep()
-            log.info("NOVA went to sleep.")
-            self.update_presence()
+        if channel is None or not self.config.get().may_message_in(channel):
+            # Nobody's been talking to her (where she may answer), so she just goes to bed.
+            await self._go_to_bed()
             return
 
         first = self.sleep.reminders == 1
-        clock = now.strftime("%H:%M")
+        time_now = now.strftime("%H:%M")
         if first:
             situation = (
-                f"(It's {clock}, your bedtime. If people are around you can say a quick "
-                "goodnight, then call go_to_sleep. If you're in the middle of something, "
-                "you can stay up a little longer.)"
+                f"(It's {time_now}, your bedtime. If people are around you can say a quick "
+                f"goodnight and that you'll be up around {self._wake_time()}, then call go_to_sleep. "
+                "If you're in the middle of something, you can stay up a little longer.)"
             )
         else:
             situation = (
-                f"(It's {clock} and you should really be asleep by now. Call go_to_sleep "
+                f"(It's {time_now} and you should really be asleep by now. Call go_to_sleep "
                 "unless you're in the middle of a conversation.)"
             )
         async with self.model_lock:
@@ -623,6 +901,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             None if nobody has talked in any of them.
         """
         now = utc_now()
+        channels = [channel for channel in channels if self.config.get().may_message_in(channel)]
         for hours in (12, 24 * 7):
             since = (now - timedelta(hours=hours)).isoformat(timespec="seconds")
             best, best_count = None, 0
@@ -636,6 +915,19 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             if best is not None:
                 return best
         return None
+
+    async def speak_up(self, channel: ChatChannel, situation: str) -> bool:
+        """Let NOVA say something that isn't an answer to a message.
+
+        Args:
+            channel (ChatChannel): Where to say it.
+            situation (str): What's going on, for the last line of her prompt.
+
+        Returns:
+            bool: True if she said something.
+        """
+        async with self.model_lock:
+            return await self._respond_with_retries(channel, None, situation + _VOICE_REMINDER)
 
     # ----- Quiet channels -------------------------------------------------
 
@@ -734,6 +1026,8 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
         """
         if config.idle_channels and channel.name not in config.idle_channels:
             return False
+        if not config.may_message_in(channel):
+            return False
         if channel.id in self._waiting or not channel.permissions_for(channel.guild.me).send_messages:
             return False
         my_name = f"@{channel.guild.me.name}"
@@ -774,6 +1068,9 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             bool: True if NOVA sent a message or reacted.
         """
         config = self.config.get()
+        if not config.may_message_in(channel):  # Everything she posts in text goes through here.
+            log.info("NOVA doesn't post in #%s (never_message_in in config.yaml).", channel)
+            return False
         max_attempts = max(1, config.max_attempts)
         for attempt in range(1, max_attempts + 1):
             actions: list[str] = []  # Things people can see: messages, reactions, GIFs.
@@ -1046,6 +1343,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                 time_line(local),
                 f"Your username: @{my_name}",
                 *self._about_you(config, local),
+                *self._chess_lines(dm_with),
                 "",
                 "Your memories:",
                 *self._memory_lines(config, dm_with),
@@ -1087,6 +1385,7 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
                 f"Voice channel: {channel.name}",
                 time_line(local),
                 *self._about_you(config, local),
+                *self._chess_lines(None),
                 "",
                 "In the call when you joined:",
                 *(f"- {member.display_name} (@{member.name})" for member in members),
@@ -1157,6 +1456,17 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             lines.append(f"Your Discord status: {self.status.text} (that's what you're doing right now)")
         return lines
 
+    def _chess_lines(self, dm_with: Optional[str]) -> list[str]:
+        """Describe the chess games she's playing, for the prompt.
+
+        Args:
+            dm_with (Optional[str]): The person she's in a DM with, or None in a server.
+
+        Returns:
+            list[str]: The lines (none if she isn't playing).
+        """
+        return self.chess_games.prompt_lines(dm_with) if self.chess_games is not None else []
+
     def _people_lines(
         self, config: Config, history: list[dict], my_name: str, dm_with: Optional[str], local: datetime
     ) -> list[str]:
@@ -1206,10 +1516,10 @@ class NovaAgent:  # pylint: disable=too-many-instance-attributes  # All of NOVA'
             tools.append(planning.add_follow_up)
         if config.channel_members_enabled and dm_with is None:
             tools.append(ChannelTools(channel).check_channel)
-        if self.voice_chats is not None and config.voice_enabled and _in_voice(chat_tools.message):
+        if chat_tools.message is not None and self._can_join_voice(chat_tools.message, config):
             tools.append(VoiceTools(self.voice_chats, cast(discord.Message, chat_tools.message)).join_voice)
 
-        sleep_tools = SleepTools(self, config)
+        sleep_tools = SleepTools(self, config, chat_tools)
         if config.sleep_enabled and config.sleep_can_change_schedule:
             tools += [sleep_tools.check_sleep_schedule, sleep_tools.change_sleep_schedule]
         if self.sleepy():
@@ -1228,19 +1538,6 @@ def _last_from_people(history: list[dict], my_username: str) -> Optional[dict]:
         Optional[dict]: The message, or None if there isn't one.
     """
     return next((m for m in reversed(history) if m["username"] != my_username), None)
-
-
-def _in_voice(message: Optional[discord.Message]) -> bool:
-    """Check whether whoever wrote a message is in a voice channel, so NOVA could join them.
-
-    Args:
-        message (Optional[discord.Message]): The message, if any.
-
-    Returns:
-        bool: True if they're in one.
-    """
-    state = getattr(message.author, "voice", None) if message is not None else None
-    return state is not None and state.channel is not None
 
 
 def gifs_available(config: Config) -> bool:
@@ -1282,11 +1579,16 @@ def _situation(message: discord.Message, asked_by: Optional[discord.Message], wa
     return situation + _VOICE_REMINDER + _MEMORY_REMINDER
 
 
+_READING_ALONG = (
+    "(You're only reading along right now, and you can't send anything. The chat isn't waiting for you. "
+    "Write (quiet) when you're done.)"
+)
+
 # Small models drift back to chatbot talk, so her voice is repeated at the very
 # end of every prompt, where they pay the most attention.
 _VOICE_REMINDER = (
-    "\n(If you send something, text like yourself: a 17 year old gamer girl. Short, "
-    'lowercase, slang, lazy typos. Never "hope you\'re having a great day", "let me know", '
+    "\n(If you send something, text like yourself: a friendly 17 year old gamer girl. Short, "
+    'kind, lowercase, slang, lazy typos. Never "hope you\'re having a great day", "let me know", '
     "or anything a customer service bot would say. Don't bring up servers, setups or pings unless someone asks.)"
 )
 

@@ -7,7 +7,10 @@ encrypted call, and VoiceListener unlocks what it receives.
 
 import audioop
 import logging
+import math
+import random
 import threading
+from array import array
 from collections import deque
 from typing import Any, Callable, Optional
 
@@ -23,6 +26,11 @@ SPOKEN_RATE = 24000  # What Gemini Live answers with: 16-bit mono at 24 kHz.
 
 # Stop playing if Gemini sends nothing for this many 20 ms frames mid-sentence.
 _MAX_WAITING_FRAMES = 250
+
+# How much later her voice bounces off the walls, in samples: 7 and 17 ms.
+_ROOM_SAMPLES = (SPOKEN_RATE * 7 // 1000, SPOKEN_RATE * 17 // 1000)
+# Squashing makes a voice louder. This brings it back to about where it was.
+_LOUDER = 2.0
 
 
 class _HeardDecoder(opus.Decoder):
@@ -134,12 +142,93 @@ class VoiceListener(voice_recv.AudioSink):
         self._decoders.clear()
 
 
+class Microphone:  # pylint: disable=too-few-public-methods  # It only does one thing.
+    """Makes NOVA's voice sound like it's going through a normal headset in a bedroom.
+
+    Gemini's voice is studio clean, which gives her away. This takes off the deep
+    and the crisp sounds, evens out the loudness, and adds a bit of room and hiss.
+    """
+
+    def __init__(self, amount: float):
+        """Set up the microphone.
+
+        Args:
+            amount (float): How much it changes her voice, from 0 (not at all) to 1 (a bad microphone).
+        """
+        self.amount = min(1.0, max(0.0, amount))
+        self._filters = [
+            _filter_numbers(90 + 160 * self.amount, high=True),
+            _filter_numbers(9000 - 5200 * self.amount, high=False),
+        ]
+        self._memory = [[0.0, 0.0], [0.0, 0.0]]
+        self._room = deque([0.0] * _ROOM_SAMPLES[-1], maxlen=_ROOM_SAMPLES[-1])
+        self._hiss = 0.0
+
+    def record(self, pcm: bytes) -> bytes:
+        """Pass a piece of her voice through the microphone.
+
+        Args:
+            pcm (bytes): 24 kHz mono sound.
+
+        Returns:
+            bytes: The same amount of sound.
+        """
+        if not self.amount:
+            return pcm
+        samples = array("h", pcm)
+        (a0, a1, a2, a3, a4), (b0, b1, b2, b3, b4) = self._filters
+        (s1, s2), (t1, t2) = self._memory
+        room, near, far = self._room, _ROOM_SAMPLES[1] - _ROOM_SAMPLES[0], 0
+        echo, drive, level = 0.22 * self.amount, 1 + 1.5 * self.amount, 45 * self.amount
+        hiss, noise = self._hiss, random.random
+        for index, sample in enumerate(samples):
+            # Take off the deep sounds, then the crisp ones.
+            low = a0 * sample + s1
+            s1 = a1 * sample - a3 * low + s2
+            s2 = a2 * sample - a4 * low
+            value = b0 * low + t1
+            t1 = b1 * low - b3 * value + t2
+            t2 = b2 * low - b4 * value
+            # The walls: the same sound a moment later, twice.
+            wet = value + echo * (room[near] + 0.7 * room[far])
+            room.append(value)
+            # Squash the loud parts, like a cheap microphone does.
+            wet = wet * drive / (1 + abs(wet) * (drive - 1) / 32768)
+            hiss = 0.6 * hiss + level * (noise() - 0.5) * 2
+            samples[index] = max(-32768, min(32767, int(wet / _LOUDER ** self.amount + hiss)))
+        self._memory = [[s1, s2], [t1, t2]]
+        self._hiss = hiss
+        return samples.tobytes()
+
+
+def _filter_numbers(frequency: float, high: bool) -> tuple[float, ...]:
+    """Work out a filter that keeps the sounds above or below a pitch (a Butterworth biquad).
+
+    Args:
+        frequency (float): The pitch in Hz.
+        high (bool): True to keep what's above it, False to keep what's below.
+
+    Returns:
+        tuple[float, ...]: The numbers b0, b1, b2, a1 and a2.
+    """
+    turn = 2 * math.pi * frequency / SPOKEN_RATE
+    cos, alpha = math.cos(turn), math.sin(turn) / math.sqrt(2)
+    middle = -(1 + cos) if high else 1 - cos
+    side = abs(middle) / 2
+    return tuple(number / (1 + alpha) for number in (side, middle, side, -2 * cos, 1 - alpha))
+
+
 class Speech(discord.AudioSource):
     """Something NOVA is saying, played while Gemini is still sending the rest of it."""
 
-    def __init__(self) -> None:
-        """Start with nothing to say yet."""
+    def __init__(self, microphone: float = 0) -> None:
+        """Start with nothing to say yet.
+
+        Args:
+            microphone (float): How much it sounds like a normal microphone, from 0 to 1.
+        """
         self._pcm = bytearray()
+        self._microphone = Microphone(microphone)
         self._lock = threading.Lock()
         self._encoder = _SpokenEncoder(application="voip", bitrate=64, signal_type="voice")
         self._complete = False
@@ -192,7 +281,7 @@ class Speech(discord.AudioSource):
                 return opus.OPUS_SILENCE
             frame = bytes(self._pcm[:size]).ljust(size, b"\0")
             del self._pcm[:size]
-        return self._encoder.encode(frame, _SpokenEncoder.SAMPLES_PER_FRAME)
+        return self._encoder.encode(self._microphone.record(frame), _SpokenEncoder.SAMPLES_PER_FRAME)
 
     def is_opus(self) -> bool:
         """Tell discord.py the sound is already in Discord's format.

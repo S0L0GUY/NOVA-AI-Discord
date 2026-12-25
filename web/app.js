@@ -56,6 +56,15 @@ function section(title, rows, className = "") {
   return el("section", `section ${className}`, title ? el("h2", "", title) : "", el("ul", "group", ...rows));
 }
 
+/** Update a countdown, like "Back in 4:05" or "Wakes up in 5:12:09". */
+function showTimeLeft(node) {
+  const seconds = Math.max(0, Math.ceil((Number(node.dataset.until) - Date.now()) / 1000));
+  const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  if (!parts[0]) parts.shift();
+  const time = parts.map((part, index) => (index ? String(part).padStart(2, "0") : part)).join(":");
+  node.textContent = seconds ? `${node.dataset.label} ${time}` : "Any second now…";
+}
+
 const listOrEmpty = (rows, text) => (rows.length ? rows : [el("li", "empty", text)]);
 
 const DRAW = {
@@ -71,6 +80,13 @@ const DRAW = {
         bar.value = tile.energy;
         bar.setAttribute("aria-label", "Energy");
         node.append(bar);
+      }
+      if (tile.countdown) {
+        const left = el("p", "countdown");
+        left.dataset.label = tile.countdown.label;
+        left.dataset.until = tile.countdown.until;
+        showTimeLeft(left);
+        node.append(left);
       }
       node.append(el("p", "sub", tile.sub));
       return node;
@@ -363,4 +379,5 @@ addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
+setInterval(() => document.querySelectorAll(".countdown").forEach(showTimeLeft), 1000);
 keepRefreshing();

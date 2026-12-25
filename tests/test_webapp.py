@@ -3,7 +3,7 @@
 import asyncio
 import base64
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -68,6 +68,20 @@ def test_shows_what_the_bot_saved(store):
     assert [group["title"] for group in pages["servers"]["groups"]] == ["Home", "Direct Messages"]
     assert pages["followups"]["items"][0]["late"] is True
     assert pages["people"]["items"][0]["notes"] == ["tall"]
+
+
+def test_counts_down_to_when_she_is_back():
+    now = datetime.now()
+    status = {"updated": now.isoformat(), "state": "awake", "away_until": (now + timedelta(minutes=4)).isoformat()}
+    tile = webapp.activity_tile(status)
+    assert tile["value"] == "Away" and tile["countdown"]["label"] == "Back in"
+    assert abs(tile["countdown"]["until"] / 1000 - now.timestamp() - 240) < 1
+    status["away_until"] = (now - timedelta(seconds=1)).isoformat()  # Back, but status.json isn't updated yet.
+    assert webapp.activity_tile(status)["value"] == "Idle"
+    asleep = {"updated": now.isoformat(), "state": "asleep", "wake_up": (now + timedelta(hours=5)).isoformat()}
+    assert webapp.sleep_tile(asleep)["countdown"]["label"] == "Wakes up in"
+    asleep["updated"] = (now - timedelta(hours=1)).isoformat()  # The bot isn't running.
+    assert "countdown" not in webapp.sleep_tile(asleep)
 
 
 def test_half_written_file_keeps_the_last_contents(tmp_path):

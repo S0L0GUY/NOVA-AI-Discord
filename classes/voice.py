@@ -18,15 +18,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import discord
 from discord.ext import voice_recv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from classes.agent_helpers import clock
 from classes.gemini_backend import DEFAULT_MODEL, api_key, call_tool, declare_tool
@@ -38,6 +40,7 @@ from constants import COMMAND_PREFIX
 
 if TYPE_CHECKING:
     from classes.ai_agent import NovaAgent
+    from classes.config import Config
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +75,37 @@ _BREAK_ICE = (
     "short sentences. Don't mention that it's quiet. They can hear you, so just say it.]"
 )
 
+_TOO_QUIET = "[Nobody has said anything for ages, so you're leaving the call. Say a quick casual bye, a few words.]"
+
+# When someone said her name and she didn't react at all.
+_NUDGE = (
+    "[Someone just said your name, and you haven't answered. If they were talking to you, call respond and answer them "
+    "now. If they were only talking about you, stay quiet: don't call anything and say nothing.]"
+)
+# Someone who talks this soon after her is probably still talking with her.
+CHATTING_SECONDS = 30
+# When someone is surely talking to her, she only waits this much of pause_seconds before answering.
+QUICK_PAUSE = 0.6
+# How many words of an answer are enough to tell that it isn't her thoughts.
+ENOUGH_WORDS = 4
+# When she forgets to call respond, these are her thoughts, not an answer.
+_THOUGHTS = re.compile(
+    r"\(quiet|\b(?:stay|keep|remain|be)\w* (?:quiet|silent)|\brespon(?:d|se)\b|\bthe user\b|\b(?:talking to|for) me\b", re.I
+)
+NUDGE_SECONDS = 0.4  # How long to wait for an answer that may still come, before that.
+
+_BACK = "[You're back at your phone and can hear everyone again. Say you're back, a few words.]"
+
+# Before she leaves because nobody talks: how long to wait for the words in a sound she
+# just heard, and how long that may keep her if the sounds go on (like a noisy mic).
+WORDS_SECONDS = 5
+NOISY_SECONDS = 60
+
+# How long she waits for a pause in the conversation before she makes one to say bye,
+# and how long saying bye may take in all.
+BYE_PATIENCE_SECONDS = 15
+BYE_TIMEOUT_SECONDS = 45
+
 
 class VoiceError(Exception):
     """Why NOVA can't join, in words for the person who asked."""
@@ -101,6 +135,17 @@ def _can_hear(member: Any) -> bool:
     """
     state = getattr(member, "voice", None)
     return state is None or not (state.self_deaf or state.deaf)
+
+
+@dataclass
+class Goodbye:
+    """Something she has to say before she goes."""
+
+    note: str  # What to tell her.
+    hurry_at: float  # From then on she stops listening, so there's a pause to say it in.
+    started: bool = False
+    heard: bool = False  # People can hear her say it.
+    done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything about one call.
@@ -135,7 +180,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._loop = asyncio.get_running_loop()
         self._task: Optional[asyncio.Task] = None
         self._ending = False
-        self.sent_away = False  # Someone made her leave, so she shouldn't come back by herself.
+        self.sent_away = False  # Someone made her leave, or nobody talked, so she shouldn't come back by herself.
 
         # The conversation with Gemini, open only while people are talking.
         self._connection = AsyncExitStack()
@@ -144,6 +189,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._resume_handle: Optional[str] = None  # Continues the conversation after a break.
         self._renew = False  # Gemini is about to hang up, so reconnect at the next quiet moment.
         self._failures = 0
+        self._use_backup = False  # Her voice model doesn't answer, so use the one she chats with.
         self._retry_at = 0.0
         self._last_active = self._opened_at = time.monotonic()
         self._connected_at = self._last_active  # When Discord was last known to be connected.
@@ -151,7 +197,12 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         # For breaking the ice when nobody talks.
         self._quiet_since = self._last_active
         self._ice_wait = random.uniform(1, 1.5)  # Times break_ice_minutes, so it doesn't feel scheduled.
-        self._broke_ice = False  # She already tried during this silence.
+        self._ice_at: Optional[float] = None  # When she last tried.
+        self._ice_ignored = 0  # How often she tried since she last talked with someone.
+
+        # For leaving when nobody talks.
+        self._words_at = self._last_active  # When someone last said actual words. Noises don't count.
+        self._going: Optional[asyncio.Task] = None  # Saying bye because of it.
 
         self._speech: Optional[Speech] = None  # What she's saying.
         self._answering = False  # Gemini is in the middle of an answer.
@@ -160,8 +211,19 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._listening = False  # Someone is talking, so it's not her turn.
         self._held: list[bytes] = []  # What she says without having called respond.
         self._heard: list[str] = []  # What people said this turn, in words. Never saved or logged.
+        self._answered = False  # People have heard her since they last talked.
+        self._owed = False  # Someone said her name, and she hasn't said anything since.
+        self._turn_done_at = 0.0  # When Gemini was last done with its turn.
+        self._joined_in_at: Optional[float] = None  # When she last joined in without being talked to.
+        self._turn_at = 0.0  # When people started talking.
+        self._turn_from: Optional[int] = None  # Who talked last, or None if she started by herself.
+        self._spoke_at = float("-inf")  # When people last heard her.
+        self._chatting_with: Optional[int] = None  # Who she said that to, or None for everyone.
         self._calling: set[asyncio.Task] = set()  # Tools that are running.
         self._noise_at: Optional[float] = None  # When she last reacted to a noise.
+        self._bye: Optional[Goodbye] = None  # What she wants to say before going away or to sleep.
+        self._awaiting = False  # It's her turn, and Gemini isn't done with it yet.
+        self._was_away = False
         self._leave_at: Optional[float] = None  # When she may go, once she has stopped talking.
         self._said: list[str] = []
         self._tools: dict[str, Callable] = {}
@@ -258,6 +320,8 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             log.exception("NOVA's voice call broke: %r", error)
         finally:
             self._ending = True
+            if self._bye is not None:
+                self._bye.done.set()  # Don't keep whoever is waiting for it.
             await self._hang_up()
             try:
                 await self._gemini.aio.aclose()
@@ -295,6 +359,123 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             self._alone_since = now
         return now - self._alone_since >= self.agent.config.get().voice_leave_after_minutes * 60
 
+    # ----- Saying bye before she goes -------------------------------------
+
+    def listeners(self) -> list[Any]:
+        """Return the people in the call who can hear her.
+
+        Returns:
+            list[Any]: The members.
+        """
+        return [member for member in self.people() if _can_hear(member)]
+
+    async def say_goodbye(self, note: str) -> bool:
+        """Have her say she's going at the next pause, and wait until she has said it.
+
+        Args:
+            note (str): What to tell her.
+
+        Returns:
+            bool: Whether people heard it.
+        """
+        if self._ending or self._leave_at is not None or self._bye is not None or not self.listeners():
+            return False
+        self._bye = bye = Goodbye(note, time.monotonic() + BYE_PATIENCE_SECONDS)
+        try:
+            async with asyncio.timeout(BYE_TIMEOUT_SECONDS):
+                await bye.done.wait()
+        except TimeoutError:
+            log.warning("NOVA didn't get to say bye in %s.", self.channel)
+        finally:
+            self._bye = None
+        return bye.heard
+
+    async def _saying_bye(self, now: float) -> bool:
+        """Say bye if she's about to go and it's quiet, and notice when she has said it.
+
+        Args:
+            now (float): The time in seconds.
+
+        Returns:
+            bool: True while she's saying it, when nothing else should happen.
+        """
+        bye = self._bye
+        if bye is None:
+            return False
+        if bye.started:
+            if bye.heard and not self.talking and not self._awaiting:
+                bye.done.set()
+            return True
+        if self._listening or self.talking or (self._awaiting and now < bye.hurry_at):
+            return False
+        bye.started = True
+        self.turns = TurnTaker(self.agent.config.get().voice_pause_seconds)  # Nobody talks over her bye.
+        await self._say_unasked(bye.note)
+        return True
+
+    async def _say_unasked(self, note: str) -> None:
+        """Have her say something out loud without anyone talking to her.
+
+        Args:
+            note (str): What to tell her.
+        """
+        self._hold_back()
+        self._speaking_up = True  # Like her "hi", this is always heard.
+        await self._greet(note)
+
+    def _is_listening(self, now: float) -> bool:
+        """Check whether she's paying attention to what people say.
+
+        Args:
+            now (float): The time in seconds.
+
+        Returns:
+            bool: False while she's away from her phone or saying bye. What people say then isn't sent to Gemini.
+        """
+        return not self.agent.away and (self._bye is None or not (self._bye.started or now >= self._bye.hurry_at))
+
+    async def _check_away(self) -> None:
+        """Notice when she comes back to her phone, and have her say so."""
+        if self.agent.away:
+            self._was_away = True
+        elif self._was_away:
+            self._was_away = False
+            if self.listeners() and self.agent.sleep.state == SleepState.AWAKE:
+                await self._say_unasked(_BACK)
+
+    def _leave_if_silent(self, now: float) -> bool:
+        """Have her say bye and leave if nobody has said a word for too long.
+
+        Args:
+            now (float): The time in seconds.
+
+        Returns:
+            bool: True if she's going.
+        """
+        if self._going is not None:
+            return True
+        if self.agent.away:
+            self._words_at = now  # She can't hear anyone, so start over when she's back.
+            return False
+        minutes = self.agent.config.get().voice_leave_after_quiet_minutes
+        too_long = now - self._words_at - minutes * 60
+        if minutes <= 0 or too_long < 0:
+            return False
+        if self.talking or self._bye is not None or self._leave_at is not None or not self.people():
+            return False  # She's busy or already going. (_should_leave handles being alone.)
+        if now - self._last_active < WORDS_SECONDS and too_long < NOISY_SECONDS:
+            return False  # That may have been someone talking after all.
+
+        async def go() -> None:
+            """Say bye if anyone can hear it, then leave."""
+            await self.say_goodbye(_TOO_QUIET)
+            self.sent_away = True  # Or she'd drop in on the same silence again.
+            self.end()
+
+        log.info("Nobody has talked in %s for too long; NOVA is leaving.", self.channel)
+        self._going = asyncio.create_task(go())
+        return True
+
     # ----- People coming and going ----------------------------------------
 
     def on_move(self, member: Any, joined: bool) -> None:
@@ -304,7 +485,9 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             member (Any): Who.
             joined (bool): True if they joined, False if they left.
         """
-        if not joined:
+        if joined:
+            self._words_at = time.monotonic()  # Give them a chance to say something.
+        else:
             self.turns.forget(member.id)
         self._notes.append(f"[{_label(member)} (@{member.name}) {'joined' if joined else 'left'} the call.]")
         del self._notes[:-20]
@@ -314,7 +497,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
 
         async def tell() -> None:
             """Post the notice, and leave if that's not possible."""
-            if not await _tell_people(self.channel):
+            if not await _tell_people(self.agent.config.get(), self.channel):
                 self.end()
 
         self._moving = asyncio.create_task(tell())
@@ -342,7 +525,9 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             await self._send(activity_start=types.ActivityStart())
             await self._send_notes()
             await self._send(text=greeting)
+            self._turn_from = None
             await self._send(activity_end=types.ActivityEnd())
+            self._awaiting = True
         except Exception as error:
             await self._connection_failed(error)
 
@@ -364,23 +549,23 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             now (float): The time in seconds.
             heard (bool): Whether someone is talking.
         """
-        if heard:
-            self._broke_ice = False
-            self._ice_wait = random.uniform(1, 1.5)
-        if heard or self.talking:
+        if heard or self.talking or self.agent.away:
             self._quiet_since = now
             return
         minutes = self.agent.config.get().voice_break_ice_minutes
-        if self._broke_ice or minutes <= 0 or now - self._quiet_since < minutes * 60 * self._ice_wait:
+        # Only words end a silence. Noises don't, or she'd keep talking to nobody.
+        tried = self._ice_at is not None and self._words_at <= self._ice_at
+        wait = minutes * 60 * self._ice_wait * 2 ** min(self._ice_ignored, 3)  # Longer if nobody talks with her.
+        if tried or minutes <= 0 or now - self._quiet_since < wait:
             return
-        listeners = [member for member in self.people() if _can_hear(member)]
+        listeners = self.listeners()
         if not listeners or self.agent.sleep.state != SleepState.AWAKE or self._leave_at is not None:
             return
-        self._broke_ice = True
+        self._ice_at = now
+        self._ice_ignored += 1
+        self._ice_wait = random.uniform(1, 1.5)
         log.info("It's been quiet in %s; NOVA is breaking the ice.", self.channel)
-        self._hold_back()
-        self._speaking_up = True  # Like her "hi", this is always heard.
-        await self._greet(_BREAK_ICE.format(names=", ".join(_label(member) for member in listeners)))
+        await self._say_unasked(_BREAK_ICE.format(names=", ".join(_label(member) for member in listeners)))
 
     async def _pass_on(self, now: float) -> None:
         """Send whatever people said since last time.
@@ -388,7 +573,10 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         Args:
             now (float): The time in seconds.
         """
+        listening = self._is_listening(now)
         while (sound := self.inbox.take()) is not None:
+            if not listening:
+                continue
             member, pcm = sound
             self._names[member.id] = _label(member)
             self.turns.hear(member.id, pcm, now)
@@ -398,16 +586,50 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             await self._connection_failed(None if self._receiver.cancelled() else self._receiver.exception())
             return
 
-        steps = self.turns.step(now, self.talking)
+        if await self._saying_bye(now):
+            return
+        await self._check_away()
+        if self._session is None and self.turns.waiting and not await self._connected(now):
+            return  # What they said is kept until she's connected.
+        if self.talking:
+            self._spoke_at = now
+        # While she's working on an answer, a small noise shouldn't make her drop it.
+        answering = self.talking or (self._awaiting and (self._owed or self._speaking_up))
+        pause = self.agent.config.get().voice_pause_seconds
+        self.turns.pause_seconds = pause * QUICK_PAUSE if self._is_for_her() else pause
+        steps = self.turns.step(now, answering)
         await self._rest_if_quiet(now, bool(steps))
-        await self._break_ice(now, bool(steps))
-        if not steps or not await self._connected(now):
+        if not self._leave_if_silent(now):
+            await self._break_ice(now, bool(steps))
+        if not steps:
+            await self._nudge(now)
+            return
+        if not await self._connected(now):
             return
         try:
             for step in steps:
                 await self._send_step(step)
         except Exception as error:
             await self._connection_failed(error)
+
+    async def _nudge(self, now: float) -> None:
+        """Ask her once more if someone said her name and she didn't say anything.
+
+        Args:
+            now (float): The time in seconds.
+        """
+        if not self._owed or self._listening or self.talking or self._awaiting or self._calling:
+            return
+        if now - self._turn_done_at < NUDGE_SECONDS or self.turns.open:
+            return
+        self._owed = False  # Only once.
+        if self.agent.away or self._bye is not None or self._leave_at is not None:
+            return
+        log.info("Someone said NOVA's name in voice and she didn't answer; asking her again.")
+        self._hold_back()
+        who = self._turn_from
+        await self._greet(_NUDGE)
+        self._turn_from = who  # It's still an answer to them.
 
     async def _rest_if_quiet(self, now: float, heard: bool) -> None:
         """Hang up on Gemini when nobody has talked for a while, or when it's about to hang up itself.
@@ -431,6 +653,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             self._stop_speaking()
             self._hold_back()
             self._listening = True
+            self._turn_at = time.monotonic()
             await self._send(activity_start=types.ActivityStart())
             await self._send_notes()
         elif isinstance(step, Speaker):
@@ -445,7 +668,9 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
                 # Gemini doesn't promise to keep text and sound in order, so say it again.
                 await self._send(text=f"[Who you heard just now, in order: {', '.join(names)}]")
             self._listening = False
+            self._turn_from = step.speakers[-1] if step.speakers else None
             await self._send(activity_end=types.ActivityEnd())
+            self._awaiting = True
             self._interrupted = False
             self._heard_from(step.speakers)
 
@@ -458,11 +683,13 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         self._held.clear()
         self._said.clear()
         self._heard.clear()
+        self._answered = False
         self._speaking_up = not self.agent.config.get().voice_decides_when_to_speak
 
     def _speak_up(self) -> None:
         """Let people hear her answer, with anything she already said of it."""
         self._speaking_up = True
+        self._ice_ignored = 0
         if _UNHEARD in self._notes:
             self._notes.remove(_UNHEARD)
             log.info("NOVA said that out loud after all.")
@@ -474,17 +701,67 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
                 self._speech.complete()  # Gemini had already sent everything.
 
     def _check_forgotten(self) -> None:
-        """Let people hear a finished answer to someone who was surely talking to her, if she forgot to call respond."""
-        if self._speaking_up or self._answering or not self._held:
+        """Let people hear her answer if she forgot to call respond.
+
+        If they're surely talking to her, that's as soon as she starts, so nobody has to wait for the end of it.
+        """
+        if self._speaking_up or not self._held or (self._answering and self._listening):
             return
+        # With one person, whatever they say is for her, but a noise isn't.
+        words = has_words("".join(self._heard))
+        alone = len(self.people()) <= 1 and words
+        if not (alone or self._owed):
+            # She came up with something to say, so let it be heard, unless she's been joining in too much.
+            said = "".join(self._said)
+            if not words or _THOUGHTS.search(said):
+                return
+            chatting = self._chatting(self._turn_from)
+            if self._answering and not (chatting and len(said.split()) >= ENOUGH_WORDS):
+                return  # Wait for the rest.
+            if not chatting and not self._may_join_in():
+                return
+        log.debug("NOVA forgot to call respond, but had an answer.")
+        self._speak_up()
+
+    def _is_for_her(self) -> bool:
+        """Check whether what's being said now is surely for her, so she can answer quickly.
+
+        Returns:
+            bool: True if someone said her name, is still talking with her, or is alone with her.
+        """
+        return self._owed or len(self.people()) <= 1 or self._chatting(self.turns.speaker)
+
+    def _chatting(self, speaker: Optional[int]) -> bool:
+        """Check whether what someone says is probably part of a conversation with her.
+
+        Args:
+            speaker (Optional[int]): Who's talking, or talked last.
+
+        Returns:
+            bool: True if it's from the person she just talked to, or she just said something to everyone.
+        """
+        recent = self._turn_at - self._spoke_at < CHATTING_SECONDS
+        return recent and self._chatting_with in (None, speaker)
+
+    def _may_join_in(self) -> bool:
+        """Check whether she may join in on other people's conversation now, and if so, count it.
+
+        Returns:
+            bool: False if she did that a moment ago.
+        """
+        now = time.monotonic()
+        wait = self.agent.config.get().voice_join_in_wait_seconds
+        if self._joined_in_at is not None and now - self._joined_in_at < wait:
+            return False
+        self._joined_in_at = now
+        return True
+
+    def _notice_name(self) -> None:
+        """Remember that someone said her name, until people have heard her answer."""
         me = self.channel.guild.me
         others = [_label(member) for member in self.channel.members if member.id != me.id]
-        heard = "".join(self._heard)
-        # With one person, whatever they say is for her, but a noise isn't.
-        alone = len(self.people()) <= 1 and has_words(heard)
-        if alone or says_name(heard, ["nova", me.name, me.display_name], others):
-            log.debug("NOVA forgot to call respond, but was talked to.")
-            self._speak_up()
+        if not self._answered and says_name("".join(self._heard), ["nova", me.name, me.display_name], others):
+            self._owed = True
 
     async def _send(self, **realtime_input: Any) -> None:
         """Send one thing to Gemini.
@@ -546,13 +823,19 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             session_resumption=types.SessionResumptionConfig(handle=self._resume_handle),
             tools=[types.Tool(function_declarations=[declare_tool(tool) for tool in self._tools.values()])],
         )
-        model = config.voice_model or config.gemini_model or DEFAULT_MODEL
+        backup = config.gemini_model or DEFAULT_MODEL
+        model = backup if self._use_backup else config.voice_model or backup
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
                 self._session = await self._connection.enter_async_context(
                     self._gemini.aio.live.connect(model=model, config=settings)
                 )
         except Exception as error:
+            if isinstance(error, errors.APIError) and model != backup and not self._resume_handle:
+                # Gemini said no to a new conversation, for example because this model isn't free for her key.
+                log.warning("Can't use %s for voice, so this call uses %s: %r", model, backup, error)
+                self._use_backup = True
+                return await self._connected(now)
             await self._connection_failed(error)
             return False
         self._renew = False
@@ -572,17 +855,28 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             self._failures = 0  # It was working, so this is a new problem.
         await self._hang_up()
         self._stop_speaking()
+        self._listening = False
+        expired = self._resume_handle is not None and "session not found" in str(error).lower()
+        if self._bye is not None:
+            self._bye.started = self._bye.heard = False  # Say it again once she's connected.
         self._hold_back()
         self._interrupted = False
         self.turns.start_over()
+        if expired:  # Only the old conversation is gone, so start a new one right away.
+            self._resume_handle = None
+            return
         if self._failures >= len(RETRY_DELAYS_SECONDS):
             log.error("NOVA can't reach Gemini for voice, so she's leaving the call.")
-            await _post(self.channel, "sry my connection keeps dying, gonna hop off 😭 (Gemini isn't answering, see the log)")
+            text = "sry my connection keeps dying, gonna hop off 😭 (Gemini isn't answering, see the log)"
+            await _post(self.agent.config.get(), self.channel, text)
             self.end()
             return
         self._retry_at = time.monotonic() + RETRY_DELAYS_SECONDS[self._failures]
         if self._failures:
             self._resume_handle = None  # Maybe the old conversation can't be continued.
+            if self.agent.config.get().voice_model and not self._use_backup:
+                self._use_backup = True
+                log.warning("The model under voice in config.yaml isn't answering, so this call uses the normal one.")
         self._failures += 1
 
     async def _hang_up(self) -> None:
@@ -594,7 +888,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             await asyncio.wait([self._receiver])
             self._receiver = None
         self._session = None
-        self._answering = False
+        self._answering = self._awaiting = False
         connection, self._connection = self._connection, AsyncExitStack()
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
@@ -630,6 +924,9 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             heard = message.server_content.input_transcription
             if heard and heard.text:
                 self._heard.append(heard.text)
+                if has_words("".join(self._heard)):
+                    self._words_at = time.monotonic()
+                self._notice_name()
                 self._check_forgotten()  # The words can come in after her answer.
             self._handle_content(message.server_content)
         if message.tool_call and message.tool_call.function_calls:
@@ -664,6 +961,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         elif not self._interrupted:
             if content.output_transcription and content.output_transcription.text:
                 self._said.append(content.output_transcription.text)
+                self._check_forgotten()
             for part in (content.model_turn.parts or []) if content.model_turn else []:
                 if part.inline_data and part.inline_data.data:
                     self._failures = 0  # It works.
@@ -674,7 +972,8 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             if self._speech is not None:
                 self._speech.complete()
         if content.turn_complete:
-            self._interrupted = False
+            self._interrupted = self._awaiting = False
+            self._turn_done_at = time.monotonic()
             self._failures = 0
             self._check_forgotten()
             self._log_said()
@@ -689,6 +988,7 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
             self._speak(pcm)
         else:
             self._held.append(pcm)
+            self._check_forgotten()
 
     def _speak(self, pcm: bytes) -> None:
         """Say something in the call, after anything she's still saying.
@@ -696,10 +996,16 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         Args:
             pcm (bytes): 24 kHz mono sound.
         """
+        if not self._answered and self._turn_from is not None:
+            log.info("NOVA started answering %.1fs after they stopped talking.", time.monotonic() - self.turns.last_heard)
+        self._answered, self._owed = True, False
+        self._chatting_with, self._spoke_at = self._turn_from, time.monotonic()
+        if self._bye is not None and self._bye.started:
+            self._bye.heard = True
         if self._speech is not None and self._speech.add(pcm):
             return
         self.client.stop_playing()  # The last speech has ended, but its thread may still be closing.
-        self._speech = Speech()
+        self._speech = Speech(self.agent.config.get().voice_microphone)
         self._speech.add(pcm)
         try:
             self.client.play(self._speech)
@@ -740,24 +1046,33 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         Returns:
             list[Callable]: The tool functions.
         """
-        is_text = isinstance(self.text_channel, discord.TextChannel)
+        config = self.agent.config.get()
+        # Follow-ups she plans go to the text channel she was asked in, or to DMs if she can't post there.
+        can_ask = isinstance(self.text_channel, discord.TextChannel) and config.may_message_in(self.text_channel)
         return [
             self.respond,
-            *([self.react_to_noise] if self.agent.config.get().voice_react_to_noise else []),
+            *([self.react_to_noise] if config.voice_react_to_noise else []),
             self.leave_call,
-            *self.agent.voice_tools(self.channel, self.text_channel.id if is_text else None),
+            *self.agent.voice_tools(self.channel, self.text_channel.id if can_ask else None),
         ]
 
-    def respond(self) -> str:
+    def respond(self, joining_in: bool = False) -> str:
         """Speak in the call. People only hear what you say after calling this, so call it first each time you want to answer.
 
         Don't call it when they're talking to each other and you have nothing to add.
+
+        Args:
+            joining_in (bool): False if they're talking to you: they said your name, asked you something, or are
+                answering what you just said. True if they're talking to each other and you want to join in.
 
         Returns:
             str: What happens next.
         """
         if self._listening:
             return "Someone started talking again. Listen first."
+        for_her = self._owed or len(self.people()) <= 1 or self._chatting(self._turn_from)
+        if joining_in and not for_her and not self._may_join_in():
+            return "You joined in a moment ago, so let them talk this time. Say nothing."
         self._speak_up()
         return "They can hear you now. Say it."
 
@@ -796,16 +1111,20 @@ class VoiceCall:  # pylint: disable=too-many-instance-attributes  # Everything a
         return "You'll leave as soon as you stop talking."
 
 
-async def _post(channel: Any, text: str) -> bool:
-    """Post a message, if she's allowed to.
+async def _post(config: Config, channel: Any, text: str) -> bool:
+    """Post a message, if she's allowed to (by Discord and by never_message_in).
 
     Args:
+        config (Config): The current settings.
         channel (Any): Where.
         text (str): The message.
 
     Returns:
         bool: Whether it was posted.
     """
+    if not config.may_message_in(channel):
+        log.info("NOVA doesn't post in %s (never_message_in in config.yaml).", channel)
+        return False
     try:
         await channel.send(text)
         return True
@@ -814,17 +1133,18 @@ async def _post(channel: Any, text: str) -> bool:
         return False
 
 
-async def _tell_people(channel: Any, where: Any = None) -> bool:
+async def _tell_people(config: Config, channel: Any, where: Any = None) -> bool:
     """Tell the people in a voice chat that NOVA is a bot and where their voice goes.
 
     Args:
+        config (Config): The current settings.
         channel (Any): The voice channel.
         where (Any): Where to post it, or None for the voice channel's own chat.
 
     Returns:
         bool: Whether it was posted.
     """
-    return await _post(where or channel, NOTICE.format(channel=channel.name, prefix=COMMAND_PREFIX))
+    return await _post(config, where or channel, NOTICE.format(channel=channel.name, prefix=COMMAND_PREFIX))
 
 
 def _count_people(channel: Any) -> int:
@@ -852,7 +1172,29 @@ class VoiceChats:
         self.calls: dict[int, VoiceCall] = {}
         self._joining = asyncio.Lock()
         self._last_look = time.monotonic()  # When she last looked for a voice chat to drop in on.
-        self._stay_out: set[int] = set()  # Channels she was sent away from, until everyone has left them.
+        self._stay_out: set[int] = set()  # Channels she was sent away from or that were too quiet, until everyone has left them.
+
+    async def join_for(self, member: Any, text_channel: Any) -> str:
+        """Join the voice channel someone is in, or else the one with the most people.
+
+        Args:
+            member (Any): Who asked, in a text channel.
+            text_channel (Any): Where they asked.
+
+        Returns:
+            str: The name of the voice channel.
+
+        Raises:
+            VoiceError: If she can't, with the reason.
+        """
+        state = getattr(member, "voice", None)
+        if state is None or state.channel is None:
+            channel = self._pick_channel(text_channel.guild, asked=True)
+            if channel is None:
+                raise VoiceError("nobody is in a voice channel you can join. Tell them to get in one first")
+            await self._join_channel(channel, text_channel)
+            return channel.name
+        return await self.join(member, text_channel)
 
     async def join(self, member: Any, text_channel: Any) -> str:
         """Join the voice channel someone is in.
@@ -876,6 +1218,25 @@ class VoiceChats:
         await self._join_channel(channel, text_channel)
         return channel.name
 
+    def has_company(self) -> bool:
+        """Check whether she's in a call with someone who can hear her.
+
+        Returns:
+            bool: True if she is.
+        """
+        return any(call.listeners() for call in self.calls.values() if not call.ending)
+
+    async def say_goodbye(self, note: str) -> bool:
+        """Have her say she's going in every call she's in, and wait until she has.
+
+        Args:
+            note (str): What to tell her.
+
+        Returns:
+            bool: True if anyone heard it.
+        """
+        return any(await asyncio.gather(*(call.say_goodbye(note) for call in list(self.calls.values()))))
+
     async def drop_in(self, guilds: Any) -> None:
         """Join a voice chat in each server without being asked, if it's time to look for one again.
 
@@ -890,7 +1251,7 @@ class VoiceChats:
         if not config.voice_enabled:
             return
         for guild in guilds:
-            if self.agent.sleep.state != SleepState.AWAKE:
+            if self.agent.sleep.state != SleepState.AWAKE or self.agent.away:
                 return
             channel = None if guild.id in self.calls else self._pick_channel(guild)
             if channel is None:
@@ -900,19 +1261,25 @@ class VoiceChats:
             except VoiceError as error:
                 log.info("NOVA couldn't drop in on %s: %s", channel, error)
 
-    def _pick_channel(self, guild: Any) -> Any:
+    def _pick_channel(self, guild: Any, asked: bool = False) -> Any:
         """Pick the voice channel with the most people that she can drop in on.
 
         Args:
             guild (Any): The server.
+            asked (bool): Someone asked for her, so she may go back to a channel she's staying out of.
 
         Returns:
             Any: The channel, or None if there isn't one.
         """
         best, most = None, 0
+        config = self.agent.config.get()
         for channel in guild.voice_channels:
+            if not config.may_message_in(channel):
+                continue  # She couldn't tell people there that she's listening.
             count = _count_people(channel)
-            if count <= most or channel == guild.afk_channel or channel.id in self._stay_out:
+            if count <= most or channel == guild.afk_channel:
+                continue
+            if channel.id in self._stay_out and not asked:
                 continue
             allowed = channel.permissions_for(guild.me)
             full = channel.user_limit and len(channel.members) >= channel.user_limit and not allowed.move_members
@@ -931,7 +1298,8 @@ class VoiceChats:
         Raises:
             VoiceError: If she can't, with the reason.
         """
-        if not self.agent.config.get().voice_enabled:
+        config = self.agent.config.get()
+        if not config.voice_enabled:
             raise VoiceError("voice is turned off in config.yaml (voice: enabled)")
         if not api_key():
             raise VoiceError("voice needs a GEMINI_API_KEY in .env")
@@ -948,7 +1316,7 @@ class VoiceChats:
                     raise VoiceError("im already in there with you")
                 await current.wait_ended()
             # Nobody should be listened to without knowing, so no notice means no joining.
-            if not await _tell_people(channel) and not await _tell_people(channel, text_channel):
+            if not await _tell_people(config, channel) and not await _tell_people(config, channel, text_channel):
                 raise VoiceError("i can't post in the voice channel's chat, so i can't tell people im listening")
             await self._connect(channel, text_channel)
 
@@ -968,6 +1336,7 @@ class VoiceChats:
             log.warning("Couldn't join voice channel %s: %r", channel, error, exc_info=True)
             raise VoiceError("i couldn't connect to the voice channel, check the log") from error
         now = datetime.now()
+        self.agent.come_back()  # Someone asked for her, so she picks up her phone.
         if self.agent.sleep.on_message(now, pinged=True) == "woken":
             self.agent.mood.on_woken(now)
             self.agent.dreams.stop()

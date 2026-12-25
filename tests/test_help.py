@@ -12,6 +12,7 @@ def test_it_lists_what_people_can_do():
     text = text_of(build_help(Config(), voice=True, gifs=True))
     for part in ("DM me", "picture", "GIF", "!join", "!leave", "remember", "who's online", "sleep schedule", "/help_nova"):
         assert part in text
+    assert "/nova_stats" in text
 
 
 def test_things_that_are_turned_off_are_left_out():
@@ -38,3 +39,8 @@ def test_it_fits_in_a_discord_embed():
     embed = build_help(Config(), voice=True, gifs=True)
     assert len(embed) <= 6000
     assert all(len(field.value) <= 1024 for field in embed.fields)
+
+
+def test_chess_is_only_listed_when_she_can_play():
+    assert "/chess_with_nova" in text_of(build_help(Config(), voice=True, gifs=True, chess=True))
+    assert "chess" not in text_of(build_help(Config(), voice=True, gifs=True))

@@ -8,16 +8,16 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from google.genai import types
+from google.genai import errors, types
 
 pytest.importorskip("discord.ext.voice_recv")
 
-from classes import voice  # noqa: E402  # pylint: disable=wrong-import-position
+from classes import voice, voice_audio  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.agent_tools import CallChannelTools  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.config import Config  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.sleep import SleepState  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.voice_attention import has_words, says_name  # noqa: E402  # pylint: disable=wrong-import-position
-from classes.voice_audio import VoiceListener  # noqa: E402  # pylint: disable=wrong-import-position
+from classes.voice_audio import Microphone, VoiceListener  # noqa: E402  # pylint: disable=wrong-import-position
 from classes.voice_turns import End, Sound, Speaker, Start, TurnTaker  # noqa: E402  # pylint: disable=wrong-import-position
 
 SAM, ALEX = 1, 2
@@ -139,12 +139,16 @@ class FakeGemini:
 
     def __init__(self, *answers):
         self.answers, self.sent, self.results, self.configs, self.fail = list(answers), [], [], [], 0
+        self.models, self.refused = [], ()
         self.sessions = []
         self.aio = SimpleNamespace(live=SimpleNamespace(connect=self.connect), aclose=self.aclose)
 
     @asynccontextmanager
     async def connect(self, model, config):
         self.configs.append(config)
+        self.models.append(model)
+        if model in self.refused:
+            raise errors.APIError(1008, {})
         if self.fail:
             self.fail -= 1
             raise ConnectionError("no internet")
@@ -225,6 +229,8 @@ def fake_agent(**config):
         remember_user=lambda user: None,
         voice_prompt=lambda channel, members: "be nova",
         voice_tools=lambda channel, text_channel: [],
+        away=False,
+        come_back=lambda: None,
     )
 
 
@@ -338,6 +344,52 @@ def test_leave_tool_waits_until_she_said_bye():
     assert gemini.results[0].name == "leave_call"
 
 
+def test_says_bye_before_going_away_and_listens_again_when_back():
+    gemini = FakeGemini(says("yo"), says("brb 5 min"), says("im back"))
+    agent = fake_agent()
+
+    async def scenario(call, client):
+        sam = client.channel.members[0]
+        await after_greeting(call, client)
+        bye = asyncio.create_task(call.say_goodbye("[Say you're going for 5 minutes.]"))
+        await wait_for(lambda: client.playing and not call._answering)
+        await asyncio.sleep(0.1)
+        assert not bye.done()  # Not before people heard all of it.
+        while client.playing.read():
+            pass
+        assert await asyncio.wait_for(bye, 2)
+        client.playing, agent.away = None, True
+        sent = len(gemini.sent)
+        await talk(call, sam, 0.5)
+        await asyncio.sleep(0.5)
+        assert len(gemini.sent) == sent and client.connected  # Nothing they say goes to Gemini.
+        agent.away = False
+        await after_greeting(call, client)
+
+    run_call(gemini, scenario, agent)
+    assert [text for text in gemini.texts() if "Say you're" in text] == ["[Say you're going for 5 minutes.]", voice._BACK]
+
+
+def test_says_bye_even_if_people_never_stop_talking(monkeypatch):
+    monkeypatch.setattr(voice, "BYE_PATIENCE_SECONDS", 0.5)
+    gemini = FakeGemini(says("yo"), [uses("respond"), *says("lol")], says("brb"))
+
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        talking = asyncio.create_task(talk(call, client.channel.members[0], 6))
+        await asyncio.sleep(0.4)
+        bye = asyncio.create_task(call.say_goodbye("[bye]"))
+        while not bye.done():
+            if client.playing is not None:
+                client.playing.read()
+            await asyncio.sleep(0.005)
+        assert bye.result() and not talking.done()
+        talking.cancel()
+
+    run_call(gemini, scenario)
+    assert "[bye]" in gemini.texts()
+
+
 def test_reconnects_where_it_left_off(monkeypatch):
     monkeypatch.setattr(voice, "RETRY_DELAYS_SECONDS", (0.05, 0.05))
     update = types.LiveServerSessionResumptionUpdate(resumable=True, new_handle="abc")
@@ -352,6 +404,29 @@ def test_reconnects_where_it_left_off(monkeypatch):
 
     run_call(gemini, scenario)
     assert [c.session_resumption.handle for c in gemini.configs] == [None, "abc"]
+
+
+def test_uses_the_normal_model_when_the_voice_model_does_not_work(monkeypatch):
+    monkeypatch.setattr(voice, "RETRY_DELAYS_SECONDS", (0.05, 0.05, 0.05))
+    agent = fake_agent(voice_model="gemini-live-1", gemini_model="gemini-4-live")
+
+    async def scenario(call, client):
+        await wait_for(lambda: client.playing)
+
+    refused = FakeGemini(says("yo"))
+    refused.refused = ("gemini-live-1",)
+    run_call(refused, scenario, agent)  # She still says hi.
+    assert refused.models == ["gemini-live-1", "gemini-4-live"]
+
+    async def keep_talking(call, client):
+        for _ in range(3):
+            await talk(call, client.channel.members[0], 0.5)
+        await wait_for(lambda: gemini.sessions)
+
+    gemini = FakeGemini()
+    gemini.fail = 2
+    run_call(gemini, keep_talking, agent)
+    assert gemini.models == ["gemini-live-1", "gemini-live-1", "gemini-4-live"]
 
 
 def test_gives_up_and_says_so_when_gemini_stays_down(monkeypatch):
@@ -382,7 +457,7 @@ def test_quiet_calls_hang_up_on_gemini_until_someone_talks(monkeypatch):
 
 
 def test_breaks_the_ice_once_per_silence():
-    gemini = FakeGemini(says("yo"), says("would u rather"), [], says("ok new topic"))
+    gemini = FakeGemini(says("yo"), says("would u rather"), [], [hears("lol")], says("ok new topic"))
     agent = fake_agent(voice_break_ice_minutes=0.4 / 60)
 
     async def scenario(call, client):
@@ -390,7 +465,10 @@ def test_breaks_the_ice_once_per_silence():
         call.on_move(person(3, "Kim"), joined=False)
         await after_greeting(call, client)  # Heard without calling respond.
         await asyncio.sleep(1)
-        assert client.playing is None and len(gemini.answers) == 2  # Nobody answered, so she leaves it.
+        assert client.playing is None and len(gemini.answers) == 3  # Nobody answered, so she leaves it.
+        await talk(call, client.channel.members[0], 0.4)
+        await asyncio.sleep(1.2)
+        assert client.playing is None and len(gemini.answers) == 2  # That was only a noise.
         await talk(call, client.channel.members[0], 0.4)
         await after_greeting(call, client)
 
@@ -417,6 +495,58 @@ def test_does_not_break_the_ice_when_she_should_not(why):
 
     run_call(gemini, scenario, agent)
     assert not any("Break the ice" in text for text in gemini.texts())
+
+
+def test_says_bye_and_leaves_when_nobody_talks_for_too_long(monkeypatch):
+    monkeypatch.setattr(voice, "WORDS_SECONDS", 0.2)
+    gemini = FakeGemini(says("yo"), says("would u rather"), says("ok im out"))
+    agent = fake_agent(voice_leave_after_quiet_minutes=1.5 / 60, voice_break_ice_minutes=0.4 / 60)
+
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        await after_greeting(call, client)  # Breaking the ice doesn't count as someone talking.
+        await wait_for(lambda: client.playing and not client.playing.ended)
+        assert client.connected and voice._TOO_QUIET in gemini.texts()
+        client.playing.cut_off()
+        await wait_for(lambda: not client.connected)
+
+    run_call(gemini, scenario, agent)
+    assert gemini.texts().count(voice._TOO_QUIET) == 1
+
+
+@pytest.mark.parametrize("why", ["talking", "someone joined", "away", "off", "only noises"])
+def test_only_leaves_when_nobody_says_words(monkeypatch, why):
+    monkeypatch.setattr(voice, "WORDS_SECONDS", 0.2)
+    heard = "<noise>" if why == "only noises" else "so anyway"
+    gemini = FakeGemini(says("yo"), *([hears(heard)] for _ in range(4)))
+    agent = fake_agent(voice_leave_after_quiet_minutes=0 if why == "off" else 1.5 / 60)
+
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        agent.away = why == "away"
+        for _ in range(4):
+            if why in ("talking", "only noises"):
+                await talk(call, client.channel.members[0], 0.3)
+            elif why == "someone joined":
+                call.on_move(client.channel.members[0], joined=True)
+            await asyncio.sleep(0.6)
+        assert (call._going is not None) == (why == "only noises")
+
+    run_call(gemini, scenario, agent)
+
+
+def test_leaves_without_a_word_when_nobody_can_hear_her(monkeypatch):
+    monkeypatch.setattr(voice, "WORDS_SECONDS", 0.2)
+    gemini = FakeGemini(says("yo"))
+
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        for member in client.channel.members:
+            member.voice = SimpleNamespace(self_deaf=True, deaf=False)
+        await wait_for(lambda: not client.connected)
+
+    run_call(gemini, scenario, fake_agent(voice_leave_after_quiet_minutes=1 / 60))
+    assert voice._TOO_QUIET not in gemini.texts()
 
 
 def test_leaves_when_alone_or_asleep():
@@ -536,7 +666,26 @@ def test_does_not_drop_in_where_or_when_she_should_not(monkeypatch):
     assert not joined
 
 
-@pytest.mark.parametrize("how", ["!leave", "disconnected", "asked out loud", "by herself"])
+def test_never_posts_in_or_drops_in_on_listed_voice_channels(monkeypatch):
+    monkeypatch.setattr(voice.discord, "VoiceChannel", SimpleNamespace)
+    chats, joined = dropping_in(monkeypatch, fake_agent(never_message_in=("vc1", "rules")))
+    listed, other = voice_channel(1, person(1, "Sam"), person(2, "Alex")), voice_channel(2, person(3, "Kim"))
+    guild = server(listed, other)
+    asyncio.run(chats.drop_in([guild]))
+    assert joined == [2] and not listed.posts  # The fullest one is listed, so she picks the other.
+
+    asker = SimpleNamespace(voice=SimpleNamespace(channel=listed))
+    rules, general = voice_channel(3), voice_channel(4)
+    rules.name, general.name = "rules", "general"
+    with pytest.raises(voice.VoiceError, match="can't tell people"):
+        asyncio.run(chats.join(asker, rules))
+    assert joined == [2]
+    asyncio.run(chats.join(asker, general))  # The notice goes where she was asked.
+    assert joined == [2, 1] and "Google" in general.posts[0]
+    assert not listed.posts and not rules.posts
+
+
+@pytest.mark.parametrize("how", ["!leave", "disconnected", "asked out loud", "too quiet", "by herself"])
 def test_stays_out_after_being_sent_away_until_everyone_left(monkeypatch, how):
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     real_call = voice.VoiceCall
@@ -567,6 +716,9 @@ def test_stays_out_after_being_sent_away_until_everyone_left(monkeypatch, how):
             chats.on_voice_state(guild.me, here, nowhere)
         elif how == "asked out loud":
             call.leave_call()
+        elif how == "too quiet":
+            channel.members[0].voice = SimpleNamespace(self_deaf=True, deaf=False)  # So there's no bye to wait for.
+            call._words_at -= 12 * 60
         else:
             call.end()
             chats.on_voice_state(guild.me, here, nowhere)  # Discord reports that too.
@@ -623,6 +775,7 @@ def test_she_is_only_heard_when_she_calls_respond():
     async def scenario(call, client):
         sam, alex = client.channel.members
         await after_greeting(call, client)
+        call._spoke_at, call._joined_in_at = float("-inf"), voice.time.monotonic()  # Not talking with her.
         await quiet_after(call, client, sam)
         await talk(call, alex, 0.4)
         await after_greeting(call, client)
@@ -780,6 +933,22 @@ def test_channels_somebody_in_the_call_cannot_see_stay_secret():
     assert "look at: none" in asyncio.run(tools.read_channel("staff"))
 
 
+def test_her_microphone_is_less_clear_but_as_loud():
+    def after(amount, pitch):
+        """How loud a tone is after the microphone, compared to before."""
+        pcm = struct.pack("<9600h", *(int(6000 * math.sin(2 * math.pi * pitch * i / 24000)) for i in range(9600)))
+        microphone = Microphone(amount)
+        heard = b"".join(microphone.record(pcm[start : start + 960]) for start in range(0, len(pcm), 960))
+        assert len(heard) == len(pcm)
+        return voice_audio.loudness(heard[4800:]) / voice_audio.loudness(pcm[4800:])
+
+    assert after(0, 1000) == 1
+    assert 0.6 < after(0.5, 1000) < 1.5
+    assert after(0.5, 50) < 0.3 and after(0.5, 11000) < 0.3  # Rumble and crisp sounds are gone.
+    loud = struct.pack("<480h", *([32767, -32768] * 240))
+    assert len(Microphone(5).record(loud)) == len(loud)  # Never breaks on the loudest sound.
+
+
 def test_filler_in_sound_packets_is_removed():
     heard = []
     listener = VoiceListener(lambda member, pcm: heard.append(pcm))
@@ -788,3 +957,157 @@ def test_filler_in_sound_packets_is_removed():
     for data, padding in ((sound, False), (sound + b"\0\0\3", True), (b"\0\0\0\4", True)):
         listener.write(person(SAM, "Sam"), SimpleNamespace(opus=data, packet=SimpleNamespace(padding=padding)))
     assert len(heard) == 2 and heard[0] == heard[1]
+
+
+# ----- Answering people, without jumping in all the time -----------------------
+
+
+def test_is_asked_again_when_someone_says_her_name_and_she_says_nothing():
+    silent = says("x")[2:]  # Gemini finishes its turn without a word.
+    about_her = [hears("nova is so funny"), *silent]
+    gemini = FakeGemini(says("yo"), [hears("nova you there"), *silent], [uses("respond"), *says("yeah")], about_her, silent)
+
+    async def scenario(call, client):
+        sam = client.channel.members[0]
+        await after_greeting(call, client)
+        await talk(call, sam, 0.4)
+        await after_greeting(call, client)
+        await talk(call, sam, 0.4)
+        await wait_for(lambda: gemini.texts().count(voice._NUDGE) == 2)
+        await asyncio.sleep(1.5)
+        assert client.playing is None  # She may still decide it wasn't for her, and is only asked once.
+
+    run_call(gemini, scenario)
+    assert gemini.texts().count(voice._NUDGE) == 2
+
+
+def test_a_small_noise_does_not_make_her_drop_an_answer():
+    gemini = FakeGemini(says("yo"), [hears("nova what do you think")])
+
+    async def scenario(call, client):
+        sam, alex = client.channel.members
+        await after_greeting(call, client)
+        await talk(call, sam, 0.4)
+        await wait_for(lambda: call._awaiting and call._owed)
+        sent = len(gemini.sent)
+        await talk(call, alex, 0.25)
+        await asyncio.sleep(0.5)
+        assert len(gemini.sent) == sent
+        for message in [uses("respond"), *says("go left")]:
+            gemini.sessions[0].queue.put_nowait(message)
+        await after_greeting(call, client)
+
+    run_call(gemini, scenario)
+
+
+def test_joins_in_only_now_and_then_but_can_always_answer():
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        call._spoke_at = float("-inf")  # Nobody is talking with her.
+        assert "hear you now" in call.respond(joining_in=True)
+        call._hold_back()
+        assert "let them talk" in call.respond(joining_in=True) and not call._speaking_up
+        assert "hear you now" in call.respond()
+        call._hold_back()
+        call._owed = True
+        assert "hear you now" in call.respond(joining_in=True)
+
+    run_call(FakeGemini(says("yo")), scenario)
+
+
+def test_a_forgotten_answer_is_heard_when_chatting_with_her_but_not_every_time():
+    forgot = [hears("that boss was rough"), *says("rip")]
+    thinking = [hears("yeah"), *says("They're not talking to me, so I'll stay quiet.")]
+    gemini = FakeGemini(says("yo"), forgot, forgot, forgot, forgot, thinking)
+
+    async def scenario(call, client):
+        sam, alex = client.channel.members
+        await after_greeting(call, client)
+        for _ in range(2):  # Whoever answers her "yo", and then the same person again.
+            await talk(call, sam, 0.4)
+            await after_greeting(call, client)
+        assert call._joined_in_at is None
+        await talk(call, alex, 0.4)
+        await after_greeting(call, client)  # Someone else, so that was joining in.
+        assert call._joined_in_at is not None
+        await quiet_after(call, client, sam)  # Not again right away.
+        call._joined_in_at = None
+        await quiet_after(call, client, sam)  # Her thoughts are never said out loud.
+
+    run_call(gemini, scenario)
+
+
+def test_a_forgotten_answer_is_heard_before_it_is_finished_when_chatting_with_her():
+    start = says("yeah that was so rough")[0]
+    gemini = FakeGemini(says("yo"), [hears("that boss was rough"), start], [hears("pass the ammo"), start])
+
+    async def scenario(call, client):
+        sam, alex = client.channel.members
+        await after_greeting(call, client)
+        await talk(call, sam, 0.4)
+        await wait_for(lambda: client.playing and call._answering)  # The rest is still coming.
+        client.playing.cut_off()
+        client.playing, call._answering, call._awaiting = None, False, False
+        await quiet_after(call, client, alex)  # Not for her, so she thinks it through first.
+
+    run_call(gemini, scenario)
+
+
+def test_answers_sooner_when_someone_is_talking_to_her():
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        assert call._is_for_her()  # Anyone may be answering her "yo".
+        call._spoke_at = float("-inf")
+        assert not call._is_for_her()
+        await asyncio.sleep(0.1)
+        assert call.turns.pause_seconds == pytest.approx(0.3)
+        call._owed = True
+        assert call._is_for_her()
+        call._owed = False
+        client.channel.members.pop()
+        await asyncio.sleep(0.1)
+        assert call.turns.pause_seconds == pytest.approx(0.3 * voice.QUICK_PAUSE)
+
+    run_call(FakeGemini(says("yo")), scenario)
+
+
+def test_what_people_say_while_connecting_fails_is_not_lost(monkeypatch):
+    monkeypatch.setattr(voice, "IDLE_SECONDS", 0.1)
+    monkeypatch.setattr(voice, "RETRY_DELAYS_SECONDS", (0.3, 0.3))
+    gemini = FakeGemini(says("yo"), [hears("nova?"), *says("hey")])
+
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        await wait_for(lambda: call._session is None)
+        gemini.fail = 1
+        before = len(gemini.sent)
+        await talk(call, client.channel.members[0], 0.2)
+        await after_greeting(call, client)
+        sound = sum(len(item["audio"].data) for item in gemini.sent[before:] if "audio" in item)
+        assert sound >= 0.2 * 32000
+
+    run_call(gemini, scenario)
+
+
+def test_starts_over_right_away_when_the_old_conversation_is_gone():
+    async def scenario(call, client):
+        await after_greeting(call, client)
+        call._resume_handle = "old"
+        await call._connection_failed(ConnectionError("1008 BidiGenerateContent session not found or expired"))
+        assert call._resume_handle is None and call._retry_at <= voice.time.monotonic() and not call._failures
+
+    run_call(FakeGemini(says("yo")), scenario)
+
+
+def test_joins_the_fullest_channel_when_asked_by_someone_who_is_not_in_one(monkeypatch):
+    chats, joined = dropping_in(monkeypatch)
+    one, two = voice_channel(1, person(1, "Sam")), voice_channel(2, person(2, "Alex"), person(3, "Kim"))
+    text = voice_channel(3)
+    server(one, two)
+    text.guild = one.guild
+    chats._stay_out.add(2)  # She was sent away, but now someone wants her back.
+    assert asyncio.run(chats.join_for(SimpleNamespace(voice=None), text)) == "VC2" and joined == [2]
+    one.members.clear()
+    two.members.clear()
+    with pytest.raises(voice.VoiceError, match="nobody is in a voice channel"):
+        asyncio.run(chats.join_for(SimpleNamespace(voice=None), text))

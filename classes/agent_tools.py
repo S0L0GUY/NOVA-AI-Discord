@@ -491,27 +491,28 @@ class PlanningTools:
 class SleepTools:
     """Going to sleep and changing her sleep schedule."""
 
-    def __init__(self, agent: NovaAgent, config: Config):
+    def __init__(self, agent: NovaAgent, config: Config, chat: ChatTools):
         """Set up the sleep tools.
 
         Args:
             agent (NovaAgent): NOVA, for her sleep state and schedule.
             config (Config): The current settings.
+            chat (ChatTools): Her chat tools for this response, for whether she said goodnight.
         """
         self.agent = agent
         self.config = config
+        self.chat = chat
 
     def go_to_sleep(self) -> str:
-        """Go to sleep for the night. Say goodnight with send_message first if you want to.
+        """Go to sleep for the night. If you're talking with people, say goodnight and when you'll be up first.
 
         Returns:
-            str: Whether you fell asleep.
+            str: Whether you're going to sleep.
         """
-        if not self.agent.sleep.go_to_sleep():
+        if not self.agent.sleepy():
             return "It's not bedtime yet."
-        log.info("NOVA went to sleep.")
-        self.agent.update_presence()
-        return "You're asleep now. Goodnight! Don't call any more tools."
+        self.agent.start_going_to_bed(self.chat.channel.id, self.chat.actions)
+        return "You're going to sleep now. Goodnight! Don't call any more tools."
 
     def check_sleep_schedule(self) -> str:
         """See your sleep schedule (bedtimes and wake-up times) for the next week.
@@ -756,13 +757,15 @@ class VoiceTools:
         self.message = message
 
     async def join_voice(self) -> str:
-        """Join the voice channel of the person who wrote the newest message. Only when they ask you to get in voice.
+        """Get in the voice chat with them. Call it when someone asks you to join, hop on or come to voice (VC, call).
+
+        It takes you to whoever asked, or to the voice channel with the most people if they aren't in one.
 
         Returns:
             str: Whether you joined, or why not.
         """
         try:
-            name = await self.voice_chats.join(self.message.author, self.message.channel)
+            name = await self.voice_chats.join_for(self.message.author, self.message.channel)
         except Exception as error:
             return f"Not joined: {error}"
         return f"You're in {name} now and can talk with everyone there out loud."

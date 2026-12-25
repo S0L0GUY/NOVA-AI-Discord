@@ -5,6 +5,7 @@
 !docker-entrypoint.sh
 !bot.py
 !webapp.py
+!setup_lichess.py
 !constants.py
 !classes/
 !web/

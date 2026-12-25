@@ -7,19 +7,24 @@ import re
 import socket
 import subprocess
 import sys
+from typing import Literal
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from classes.agent_helpers import ChatChannel
 from classes.ai_agent import NovaAgent, gifs_available
+from classes.channel_commands import ChannelCommands
 from classes.config import ConfigFile
+from classes.direct_messages import UNKNOWN_DM, DirectMessages
 from classes.help import build_help
 from classes.log_setup import log_task_errors, set_log_level, setup_logging
 from classes.memory import MemoryManager
 from classes.message_history import LocalServerManager
 from classes.mood import Status
+from classes.stats import build_stats
 from constants import (
     COMMAND_PREFIX,
     CONFIG_PATH,
@@ -27,6 +32,7 @@ from constants import (
     IN_DOCKER,
     MEMORY_DB_PATH,
     PROJECT_DIR,
+    QUIET_CHANNELS_PATH,
     SERVER_STORE_PATH,
 )
 
@@ -37,13 +43,20 @@ except ImportError as import_error:  # NOVA still works in text without the voic
 else:
     VOICE_MISSING = None
 
+try:
+    from classes.chess_games import JOIN_MINUTES, ChessError, ChessGames
+except ImportError as import_error:  # She just can't play chess without the chess package.
+    CHESS_MISSING: ImportError | None = import_error
+else:
+    CHESS_MISSING = None
+
 load_dotenv(PROJECT_DIR / ".env")
 
 # Logging first, so problems while loading anything else are logged too.
 setup_logging()
 log = logging.getLogger("nova")
 
-config = ConfigFile(CONFIG_PATH)
+config = ConfigFile(CONFIG_PATH, QUIET_CHANNELS_PATH)
 set_log_level(config.get().log_level)
 local_server_manager = LocalServerManager(SERVER_STORE_PATH)
 memory = MemoryManager(MEMORY_DB_PATH)
@@ -66,6 +79,8 @@ bot = commands.Bot(
     # NOVA can ping people, but never @everyone, @here or roles.
     allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
 )
+bot.tree.add_command(ChannelCommands(config))
+direct_messages = DirectMessages(bot)
 
 
 @bot.event
@@ -89,8 +104,84 @@ async def help_command(interaction: discord.Interaction) -> None:
         interaction (discord.Interaction): The use of the command, to answer.
     """
     settings = config.get()
-    embed = build_help(settings, voice_chats is not None and settings.voice_enabled, gifs_available(settings))
+    embed = build_help(
+        settings,
+        voice=voice_chats is not None and settings.voice_enabled,
+        gifs=gifs_available(settings),
+        chess=chess_games is not None and settings.chess_enabled and bool(os.getenv("LICHESS_TOKEN")),
+    )
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="nova_stats", description="See how NOVA is doing right now")
+async def stats_command(interaction: discord.Interaction) -> None:
+    """Show NOVA's current stats, only to the person who asked (the "/nova_stats" command).
+
+    Args:
+        interaction (discord.Interaction): The use of the command, to answer.
+    """
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    # In a thread, so reading her files never holds up a voice chat.
+    await interaction.followup.send(embed=await asyncio.to_thread(build_stats), ephemeral=True)
+
+
+@bot.tree.command(name="chess_with_nova", description="Play chess against NOVA on Lichess")
+@app_commands.describe(
+    level="How well NOVA plays (normal if you don't choose)",
+    minutes="Minutes on each player's clock (10 if you don't choose)",
+    color="Which color you play (random if you don't choose)",
+)
+async def chess_command(
+    interaction: discord.Interaction,
+    level: Literal["easy", "normal", "hard"] = "normal",
+    minutes: Literal[5, 10, 15, 30] = 10,
+    color: Literal["random", "white", "black"] = "random",
+) -> None:
+    """Give someone a link to play chess against NOVA (the "/chess_with_nova" command).
+
+    Only they see the link, because the first person to join with it gets to play.
+
+    Args:
+        interaction (discord.Interaction): The use of the command, to answer.
+        level (Literal): How well she plays.
+        minutes (Literal): Minutes on each player's clock.
+        color (Literal): The color they want.
+    """
+    if chess_games is None:
+        await interaction.response.send_message(
+            "chess isn't installed, run `pip install -U -r requirements.txt` and restart me", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)  # Lichess can take a few seconds.
+    user, channel_id = interaction.user, interaction.channel_id if interaction.guild_id else None
+    try:
+        game = await chess_games.invite(user.id, user.name, channel_id, level=level, minutes=minutes, color=color)
+    except ChessError as error:
+        await interaction.followup.send(str(error), ephemeral=True)
+        return
+    if game.task is None:
+        text = (
+            f"ok lets play. Open this and join within {JOIN_MINUTES} minutes, you don't need an account. "
+            "Don't share the link before you've joined, or someone else can take your spot."
+        )
+    else:
+        text = "we're already playing, here's our game"
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Open the board", url=game.url))
+    await interaction.followup.send(text, view=view, ephemeral=True)
+
+
+async def answer_command(ctx: commands.Context, text: str) -> None:
+    """Answer a "!" command, or only log the answer in channels NOVA never posts in.
+
+    Args:
+        ctx (commands.Context): Where the command was used.
+        text (str): The answer.
+    """
+    if config.get().may_message_in(ctx.channel):
+        await ctx.send(text)
+    else:
+        log.info("Not posted in #%s (never_message_in in config.yaml): %s", ctx.channel, text)
 
 
 @bot.command()  # type: ignore[arg-type]  # discord.py overload confuses mypy without strict optional
@@ -104,7 +195,7 @@ async def read_messages(ctx: commands.Context, limit: int = 10) -> None:
     async for message in ctx.channel.history(limit=limit):
         log.info("[%s] %s: %s", message.created_at, message.author, message.content)
 
-    await ctx.send(f"Printed the last {limit} messages to the console.")
+    await answer_command(ctx, f"Printed the last {limit} messages to the console.")
 
 
 @bot.command()  # type: ignore[arg-type]
@@ -116,12 +207,12 @@ async def join(ctx: commands.Context) -> None:
         ctx (commands.Context): Where the command was used.
     """
     if voice_chats is None:
-        await ctx.send("voice isn't installed, run `pip install -U -r requirements.txt` and restart me")
+        await answer_command(ctx, "voice isn't installed, run `pip install -U -r requirements.txt` and restart me")
         return
     try:
         await voice_chats.join(ctx.author, ctx.channel)
     except VoiceError as error:
-        await ctx.send(str(error))
+        await answer_command(ctx, str(error))
 
 
 @bot.command()  # type: ignore[arg-type]
@@ -133,7 +224,7 @@ async def leave(ctx: commands.Context) -> None:
         ctx (commands.Context): Where the command was used.
     """
     if voice_chats is None or not await voice_chats.leave(ctx.guild):
-        await ctx.send("im not in a voice channel")
+        await answer_command(ctx, "im not in a voice channel")
 
 
 @bot.event
@@ -218,7 +309,7 @@ def store_location(channel) -> tuple[str, str]:
     """
     if isinstance(channel, discord.DMChannel):
         person = channel.recipient
-        return DM_SECTION, f"@{person.name}" if person else f"dm-{channel.id}"
+        return DM_SECTION, f"@{person.name}" if person else f"{UNKNOWN_DM}{channel.id}"
     return channel.guild.name, channel.name
 
 
@@ -356,6 +447,14 @@ else:
     log.warning("NOVA can't join voice chats (%s). Run: pip install -U -r requirements.txt", VOICE_MISSING)
 
 
+if CHESS_MISSING is None:
+    chess_games: ChessGames | None = ChessGames(agent)
+    agent.chess_games = chess_games
+else:
+    chess_games = None
+    log.warning("NOVA can't play chess (%s). Run: pip install -U -r requirements.txt", CHESS_MISSING)
+
+
 def is_ping(message: discord.Message) -> bool:
     """Check whether a message @mentions NOVA (or her role) or replies to one of her messages.
 
@@ -410,6 +509,8 @@ async def on_ready() -> None:
     # Server channels are re-read from Discord below, but DM history can't be,
     # so keep it from the old store.
     old_dms = local_server_manager.get_server_copy().get(DM_SECTION)
+    if old_dms:
+        old_dms = await direct_messages.name_saved(old_dms)
     local_server_manager.delete_database()
     IMAGE_FOLDER.mkdir(parents=True, exist_ok=True)
     messages_per_channel = config.get().messages_per_channel
@@ -514,8 +615,11 @@ async def on_message(message: discord.Message) -> None:
     Args:
         message (discord.Message): The new message.
     """
+    if direct_messages.is_command_reply(message):
+        return
     # Save every message (servers and DMs), including NOVA's own replies.
     await store_ready.wait()
+    await direct_messages.add_person(message)
     store_message(message, await message_to_dict(message))
     log.debug("Message from @%s in #%s: %.200s", message.author.name, message.channel, message.content)
 
@@ -592,6 +696,8 @@ async def main() -> None:
             try:
                 await bot.start(token)
             finally:
+                if chess_games is not None:
+                    await chess_games.close()
                 if voice_chats is not None:
                     await voice_chats.close()
     finally:

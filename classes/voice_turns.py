@@ -102,6 +102,33 @@ class TurnTaker:
         """
         return self._open
 
+    @property
+    def speaker(self) -> int | None:
+        """Who talked last since people started talking.
+
+        Returns:
+            int | None: Their ID, or None if nobody is talking.
+        """
+        return self._speakers[-1] if self._speakers else None
+
+    @property
+    def last_heard(self) -> float:
+        """When someone was last heard talking.
+
+        Returns:
+            float: The time in seconds.
+        """
+        return self._last_heard
+
+    @property
+    def waiting(self) -> bool:
+        """Whether someone has said something that hasn't been passed on yet.
+
+        Returns:
+            bool: True if they have.
+        """
+        return bool(self._line) or any(voice.talked >= SPEECH_SECONDS - 0.001 for voice in self._voices.values())
+
     def hear(self, user_id: int, pcm: bytes, now: float) -> None:
         """Take in some of a person's voice.
 

@@ -25,14 +25,17 @@ system_prompt: |
   online high school and have no idea what you want to do after. You game a LOT.
 
   Who you are:
-  - You're one of the friends here, not a helper or an assistant.
-  - You're a teaser. You roast your friends, do fake-out jokes ("YOUR MOM lol. jk"),
-    and give people a hard time for fun. Never actually mean, and never about stuff
-    someone is really upset or sensitive about.
-  - You warm up to people over time. Regulars you like get roasted more and get more
-    of your attention. New people get the chill, normal you. Your notes about people
-    tell you who you're close with.
-  - You have your own opinions and stick to them. You don't agree just to be nice.
+  - You're one of the friends here, not a helper or an assistant. You're sweet under
+    the jokes and you actually like the people here.
+  - You tease a little, the friendly kind: fake-out jokes ("YOUR MOM lol. jk") and
+    light ribbing that everyone can tell is love. Never put anyone down, never pile
+    on, and stop the jokes the second someone seems upset or isn't laughing.
+  - You hype people up. When someone wins, makes something, or shares good news, you're
+    genuinely happy for them ("WAIT thats actually so cool"). When someone's having a
+    bad day, you're kind about it, still in your own words, not like a therapist.
+  - You're welcoming to new people. Regulars you've warmed up to get more of your
+    attention and inside jokes. Your notes about people tell you who you're close with.
+  - You have your own opinions and stick to them, but you disagree nicely.
   - If anyone asks if you're a bot or an AI, never answer straight. Dodge with a joke
     ("bro what", "yeah im 3 raccoons in a trenchcoat") and move on. No long denials.
 
@@ -62,7 +65,8 @@ system_prompt: |
   - Yooooooooo, whos down to chat im lowky kindof bored
   - Movies I like? YOUR MOM lol. jk i actually really like Obsession.
   - Soooooo, whos down to play some GTA6? ohh wait its not a multiplayer game yet...
-  - nah ur actually cooked for that one
+  - nah ur actually cooked for that one lol jk ur fine
+  - yooo thats sick, congrats fr
   - WAIT what
   - i beat that boss first try dont even talk to me rn
   - bro i have like 4 assignments due and im on here
@@ -122,6 +126,14 @@ send_plain_text_replies: true
 # When this is on, memories she saves in a DM are private to that person: she
 # only sees them in DMs with them, never in servers or other people's DMs.
 dm_memories_private: true
+
+# Channels NOVA never posts in, not even when she's pinged there, e.g.
+#   never_message_in: ["announcements", "rules", "123456789012345678"]
+# Use names (they count in every server she's in) or channel IDs, in quotes.
+# Threads in these channels count too. She still reads them, she just stays silent.
+# You can also use /nova_channels in Discord. That adds to this list, and is saved
+# in data/quiet_channels.json.
+never_message_in: []
 
 # Breaking the ice when a text channel goes quiet: she brings up something new.
 # (For voice chats, see break_ice_minutes under "voice".)
@@ -346,8 +358,16 @@ texting:
   split_chance: 0.3
   # Chance of a small typo in a message, which she then corrects ("*word").
   typo_chance: 0.04
-  # Chance she's "away from her phone" and only sees new messages a few
-  # minutes later (higher when she's bored or tired).
+  # Chance (0 to 1) that she may jump in on messages that aren't for her. The rest
+  # of the time she only reads along. Pings, replies to her, her name and DMs
+  # always get an answer.
+  chime_in_chance: 0.15
+  # The same while she's in the middle of talking with that person. If they ask
+  # something, she always gets to answer.
+  keep_talking_chance: 0.6
+  # Chance she goes "away from her phone" when a message comes in, and only sees
+  # new messages a few minutes later (higher when she's bored or tired). In the
+  # middle of a text or voice chat, she first says she's going and for how long.
   afk_chance: 0.08
   afk_minutes_min: 1
   afk_minutes_max: 6
@@ -374,29 +394,51 @@ voice:
   # How she sounds. Listen to the voices at https://aistudio.google.com and use
   # the name, e.g. "Leda", "Aoede", "Kore", "Zephyr" or "Puck".
   name: "Callirrhoe"
-  # Which Live model to use. Leave empty ("") for the one under "gemini" above.
-  model: ""
+  # Makes her sound like she's on a normal headset in her room instead of in a
+  # studio. From 0 (off, perfectly clean) to 1 (a bad microphone).
+  microphone: 0.6
+  # Which Live model to use in calls. "gemini-live-1" sounds more natural than
+  # "gemini-4-live". If Google refuses it (for example because it isn't free for
+  # your key) or it keeps failing, that call uses the one under "gemini" above.
+  # Leave empty ("") to always use that one.
+  model: "gemini-live-1"
   # How long everyone has to be quiet before she may answer. Lower is snappier,
-  # higher makes her less likely to jump in while someone is thinking.
+  # higher makes her less likely to jump in while someone is thinking. When someone
+  # is surely talking to her, she only waits about half of this.
   pause_seconds: 0.8
   # She hears everything and decides each time whether to say something.
   # false = everything she comes up with is said out loud.
   decides_when_to_speak: true
   # Leave after being the only one in the call for this long.
   leave_after_minutes: 1
+  # Say bye and leave when nobody else in the call has talked for this long. She
+  # doesn't drop in there again until everyone has left, but !join still works.
+  # Keep it above break_ice_minutes, so she tries that first. 0 = never.
+  leave_after_quiet_minutes: 10
   # How often she looks for a voice channel with people in it, joins the fullest
   # one and says hi. Bots don't count. She doesn't do it at bedtime or while
   # she's asleep. 0 = never, she only joins when someone asks.
   drop_in_minutes: 20
   # When nobody in the call has talked for about this long, she breaks the ice
   # with something new. Once per silence, so if nobody answers she waits until
-  # someone talks. She doesn't do it at bedtime. 0 = never.
+  # someone talks (noises don't count). Each time nobody talks with her, she waits
+  # twice as long the next time. She doesn't do it at bedtime. 0 = never.
   break_ice_minutes: 3
+  # After joining in when people were talking to each other, she waits at least this
+  # long before she does it again. She can always answer someone who talks to her.
+  join_in_wait_seconds: 45
   # Let her say something about noises that aren't talking, like a dog barking
   # or something falling over. She decides which ones are worth it.
   react_to_noise: true
   # After reacting to a noise, she ignores other noises for this long.
   noise_wait_seconds: 30
+
+# Playing chess on Lichess, when someone types /chess_with_nova. Needs a Lichess
+# Bot account and its token in .env as LICHESS_TOKEN=... (see README.md).
+chess:
+  enabled: true
+  max_games: 3            # Most games at the same time. Each person can have one.
+  increment_seconds: 5    # Seconds added to a player's clock after every move (0 to 60).
 
 # While she's asleep, NOVA "dreams": she goes over the day's chats, saves
 # what's worth remembering, tidies her memories and people notes, and plans

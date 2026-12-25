@@ -338,7 +338,7 @@ class SleepCycle:
         if self.state == SleepState.AWAKE:
             return self._night_starts(now, first_update)
         if self.state == SleepState.BEDTIME:
-            if self.bedtime_since and now - self.bedtime_since >= timedelta(minutes=force_after_minutes):
+            if self.overdue(now, force_after_minutes):
                 self.state = SleepState.ASLEEP
                 return "fell_asleep"
         elif self.state == SleepState.WOKEN:
@@ -409,6 +409,20 @@ class SleepCycle:
         self.last_activity = now
         return "ok"
 
+    def overdue(self, now: datetime, force_after_minutes: float) -> bool:
+        """Check whether she's stayed up so long after bedtime that she has to sleep now.
+
+        Args:
+            now (datetime): The current local time.
+            force_after_minutes (float): How long after bedtime she falls asleep anyway.
+
+        Returns:
+            bool: True if she should go to sleep.
+        """
+        if self.state != SleepState.BEDTIME or self.bedtime_since is None:
+            return False
+        return now - self.bedtime_since >= timedelta(minutes=force_after_minutes)
+
     def reminder_due(self, now: datetime, every_minutes: float) -> bool:
         """Check whether it's time to remind her to go to sleep again.
 
@@ -455,7 +469,8 @@ class SleepCycle:
             bedtime = self.window[0].strftime("%H:%M")
             return (
                 f"It's past your bedtime ({bedtime}) and you're getting sleepy. Wrap up "
-                "naturally: say goodnight if you're talking with people, then call go_to_sleep."
+                "naturally: if you're talking with people, say goodnight and when you'll be up "
+                f"({self.window[1]:%H:%M}), then call go_to_sleep."
             )
         if self.state == SleepState.WOKEN:
             return (

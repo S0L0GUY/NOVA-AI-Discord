@@ -8,13 +8,14 @@ from classes.config import Config
 from constants import COMMAND_PREFIX
 
 
-def build_help(config: Config, voice: bool, gifs: bool) -> discord.Embed:
+def build_help(config: Config, voice: bool, gifs: bool, chess: bool = False) -> discord.Embed:
     """Write the /help_nova message, leaving out anything that's turned off.
 
     Args:
         config (Config): The current settings.
         voice (bool): Whether she can join voice chats.
         gifs (bool): Whether she can send GIFs.
+        chess (bool): Whether she can play chess.
 
     Returns:
         discord.Embed: The message.
@@ -24,7 +25,7 @@ def build_help(config: Config, voice: bool, gifs: bool) -> discord.Embed:
         "🎙️ Voice chats": _voice_lines(config) if voice else [],
         "🧠 Memory": _memory_lines(config),
         "✨ If you ask, I can": _ask_lines(config),
-        "⌨️ Commands": _command_lines(voice),
+        "⌨️ Commands": _command_lines(voice, chess),
     }
     embed = discord.Embed(
         title="What you can do with me",
@@ -118,16 +119,21 @@ def _ask_lines(config: Config) -> list[str]:
     return lines
 
 
-def _command_lines(voice: bool) -> list[str]:
+def _command_lines(voice: bool, chess: bool) -> list[str]:
     """List her commands.
 
     Args:
         voice (bool): Whether she can join voice chats.
+        chess (bool): Whether she can play chess.
 
     Returns:
         list[str]: One line per command.
     """
     lines = ["`/help_nova` shows this. Only you can see it."]
+    lines.append("`/nova_stats` shows how I'm doing right now, in numbers. Only you can see it.")
+    lines.append("`/nova_channels` picks channels I don't message in. Only for people who can manage the server.")
+    if chess:
+        lines.append("`/chess_with_nova` gets you a link to play chess against me on Lichess. We can keep talking here.")
     if voice:
         lines += [
             f"`{COMMAND_PREFIX}join` brings me into your voice channel.",

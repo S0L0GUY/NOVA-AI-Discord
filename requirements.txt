@@ -6,4 +6,5 @@ python-dotenv
 pyyaml
 customtkinter
 google-genai
+chess
 aiohttp
